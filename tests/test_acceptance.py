@@ -1,0 +1,698 @@
+import ast
+import json
+import sqlite3
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock
+from zoneinfo import ZoneInfo
+
+from telebot import types
+from telebot.apihelper import ApiTelegramException
+
+from app import Application, copy_database
+from config import Config
+from copy_text import t
+from game import Game, PAIR_SECONDS, Refused, SKIP_SECONDS, form_revision, migrate, transaction
+from ui import Interface
+
+START = 1_800_000_000
+ADMIN = 990
+
+
+class Acceptance(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.db = Path(temporary.name) / "game.sqlite3"
+        migrate(self.db)
+        self.c = Config("test", ZoneInfo("Europe/Moscow"),
+                        tuple(f"Тестовая фраза {i}" for i in range(20)),
+                        frozenset({ADMIN}))
+        self.c.validate()
+        self.telegram = Mock()
+        self.app = Application(self.db, self.c, self.telegram)
+        with transaction(self.db) as db:
+            Game(db, self.c, START - 1).initialize()
+
+    def register(self, game, uid, description=None, alias=None):
+        game.user(uid)
+        game.save_form(uid, {"name": f"Игрок {uid}", "class": "9А", "alias": alias or f"Псевдоним {uid}",
+                             "description": description or f"Подробное описание игрока номер {uid}"})
+        return game.person(uid)["id"]
+
+    def roster(self, game, count):
+        game.now = START - 1
+        game.start_game(ADMIN)
+        result = [self.register(game, uid) for uid in range(1, count + 1)]
+        game.now = START
+        return result
+
+    @staticmethod
+    def callback(uid, event, data):
+        return types.Update.de_json({
+            "update_id": event,
+            "callback_query": {"id": str(event), "from": {"id": uid, "is_bot": False, "first_name": "Участник"},
+                               "message": {"chat": {"id": uid, "type": "private"}, "message_id": 1, "date": 1},
+                               "data": data, "chat_instance": "chat"},
+        })
+
+    @staticmethod
+    def api_error(code, retry=0):
+        return ApiTelegramException("sendMessage", None, {
+            "error_code": code, "description": "Ошибка Telegram", "parameters": {"retry_after": retry},
+        })
+
+    def test_normalized_uniqueness_concurrent(self):
+        gate = threading.Barrier(2)
+        with transaction(self.db) as db:
+            Game(db, self.c, START - 2).start_game(ADMIN)
+
+        def create(uid, description):
+            gate.wait()
+            with transaction(self.db) as db:
+                g = Game(db, self.c, START - 1)
+                try:
+                    self.register(g, uid, description)
+                    return True
+                except Refused:
+                    return False
+
+        with ThreadPoolExecutor(2) as pool:
+            result = [pool.submit(create, 1, "Зелёный  шарф на  большой перемене"),
+                      pool.submit(create, 2, "зеленый шарф на большой перемене")]
+            self.assertCountEqual([future.result() for future in result], [True, False])
+
+    def test_admin_and_assignment_privacy(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            a, b, _ = self.roster(g, 3)
+            pair = g.assign(a, b)
+            view = Interface(g, 1, 0).task()
+            own, other = g.assignment(pair, a), g.assignment(pair, b)
+            self.assertIn(own["phrase"], view.text)
+            self.assertNotIn(other["phrase"] + "\n", view.text)
+            self.assertNotIn(g.participant(b)["alias"], view.text)
+            self.assertNotIn("Игрок 2", view.text)
+        for event, action in enumerate((f"person:{b}", f"pdetail:{pair}", f"dq:{b}", "admin", f"choose:{pair}"), 1):
+            _, view = self.app.process(self.callback(3, event, action), START + 1)
+            self.assertIn("доступ", view.lower())
+
+    def test_automatic_and_manual_assignment_concurrency(self):
+        with transaction(self.db) as db:
+            a, b, _ = self.roster(Game(db, self.c), 3)
+        gate = threading.Barrier(2)
+
+        def assign(manual):
+            gate.wait()
+            with transaction(self.db) as db:
+                g = Game(db, self.c, START + 1)
+                if manual:
+                    try:
+                        g.assign(a, b, ADMIN)
+                    except Refused:
+                        pass
+                else:
+                    g.match()
+
+        with ThreadPoolExecutor(2) as pool:
+            for future in [pool.submit(assign, False), pool.submit(assign, True)]:
+                future.result()
+        with transaction(self.db) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM pairs").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM active_slots").fetchone()[0], 2)
+
+    def test_repeat_rules_and_expiry(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            a, b = self.roster(g, 2)
+            pair = g.assign(a, b)
+            g.now += PAIR_SECONDS
+            g.advance()
+            self.assertEqual(g.pair(pair)["outcome"], "expired")
+            self.assertFalse(g.compatible(b, a))
+            g.now += self.c.retry_hours * 3600
+            self.assertTrue(g.compatible(b, a))
+            pair = g.assign(b, a)
+            g.skip(2, pair)
+            g.now += 2 * PAIR_SECONDS
+            self.assertFalse(g.compatible(b, a))
+
+    def test_answers_persist_and_updates_are_idempotent(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            a, b = self.roster(g, 2)
+            pair = g.assign(a, b)
+            first, second = g.assignment(pair, a), g.assignment(pair, b)
+            options = json.loads(first["options"])
+            self.assertEqual(len({value for _, value in options}), 4)
+            self.assertNotIn(first["phrase"], [value for _, value in options])
+        event = self.callback(1, 11, f"ans:{pair}:{first['correct']}")
+        _, view = self.app.process(event, START + 1)
+        self.assertIn("Ожидаем", view.text)
+        self.assertNotIn("ans:", view.markup().to_json())
+        restarted = Application(self.db, self.c, self.telegram)
+        self.assertEqual(restarted.process(event, START + 2), (None, None))
+        _, view = restarted.process(self.callback(1, 12, f"ans:{pair}:{first['correct']}"), START + 2)
+        self.assertIn("уже принят", view)
+        _, view = restarted.process(self.callback(2, 13, f"ans:{pair}:{second['correct']}"), START + 3)
+        self.assertIn("Баланс: 10", view.text)
+        with transaction(self.db) as db:
+            g = Game(db, self.c, START + 3)
+            self.assertEqual(g.pair(pair)["outcome"], "success")
+            self.assertEqual([g.stats(pid)["balance"] for pid in (a, b)], [10, 10])
+            self.assertEqual([g.participant(pid)["status"] for pid in (a, b)], ["completed", "completed"])
+            self.assertEqual([row[0] for row in g.all("SELECT DISTINCT kind FROM outbox")], ["new"])
+
+    def test_wrong_after_partner_correct(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            a, b = self.roster(g, 2)
+            pair = g.assign(a, b)
+            g.answer(1, pair, g.assignment(pair, a)["correct"])
+            info = g.assignment(pair, b)
+            wrong = next(token for token, _ in json.loads(info["options"]) if token != info["correct"])
+            g.answer(2, pair, wrong)
+            self.assertEqual([g.stats(pid)["balance"] for pid in (a, b)], [0, -10])
+            self.assertFalse(g.compatible(a, b))
+            with self.assertRaises(Refused):
+                g.answer(2, pair, wrong)
+
+    def test_skip_cooldown_exit_and_absence(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            a, b, c, d = self.roster(g, 4)
+            pair = g.assign(a, b)
+            g.skip(1, pair)
+            self.assertEqual([g.stats(pid)["balance"] for pid in (a, b)], [0, 5])
+            next_pair = g.assign(a, c)
+            g.now += SKIP_SECONDS - 1
+            with self.assertRaises(Refused):
+                g.skip(1, next_pair)
+            g.now += 1
+            g.skip(1, next_pair)
+            third = g.assign(a, d)
+            g.participation(1, "absence", third)
+            self.assertEqual(g.pair(third)["outcome"], "absence")
+            self.assertEqual(g.stats(d)["balance"], 0)
+            self.assertEqual(g.participant(a)["status"], "absent")
+            midnight = g.participant(a)["absent_until"]
+            self.assertFalse(g.compatible(a, d))
+            g.now = midnight
+            g.advance()
+            self.assertTrue(g.compatible(a, d))
+            pair = g.assign(a, d)
+            g.participation(1, "exit", pair)
+            self.assertEqual(g.pair(pair)["outcome"], "exit")
+            self.assertEqual(g.participant(a)["status"], "exited")
+            self.assertEqual(g.stats(d)["balance"], 0)
+            with self.assertRaises(Refused):
+                self.register(g, 1)
+
+    def test_penalty_snapshot_and_deadline(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            ids = self.roster(g, 7)
+            a = ids[0]
+            self.assertEqual([g.penalty(s, b) for s, b in ((4, 200), (5, 50), (8, 80), (10, 100), (20, 200))],
+                             [0, 4, 5, 5, 7])
+            for index in range(1, 6):
+                b = ids[index]
+                pair = g.assign(a, b)
+                self.assertEqual(g.assignment(pair, a)["penalty"], 0)
+                g.answer(1, pair, g.assignment(pair, a)["correct"])
+                g.answer(index + 1, pair, g.assignment(pair, b)["correct"])
+            b = ids[6]
+            pair = g.assign(a, b)
+            self.assertIn("спишется 4", Interface(g, 1, 0).task().text)
+            g.answer(1, pair, g.assignment(pair, a)["correct"])
+            g.c = replace(self.c, protected_meetings=9)
+        app = Application(self.db, g.c, self.telegram)
+        _, view = app.process(self.callback(7, 31, f"skip:{pair}"), START + PAIR_SECONDS)
+        self.assertIn("Срок истёк", view)
+        _, view = app.process(self.callback(1, 32, f"ans:{pair}:invalid"), START + PAIR_SECONDS)
+        self.assertIn("Срок истёк", view)
+        with transaction(self.db) as db:
+            g = Game(db, self.c, START + PAIR_SECONDS)
+            self.assertEqual(g.pair(pair)["outcome"], "expired")
+            self.assertEqual(g.stats(a)["balance"], 46)
+            self.assertEqual(g.stats(b)["balance"], 0)
+            self.assertEqual(g.one("SELECT COUNT(*) FROM ledger WHERE pair=?", pair)[0], 2)
+
+    def test_rank_and_final_after_delayed_worker(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            ids = self.roster(g, 4)
+            pair = g.assign(ids[0], ids[1])
+            g.skip(1, pair)
+            earlier = g.assign(ids[0], ids[2])
+            g.now = START + PAIR_SECONDS
+            later = g.assign(ids[1], ids[3])
+            g.now += 400
+            g.finish(ADMIN)
+            g.advance()
+            with self.assertRaises(Refused):
+                g.finish(ADMIN)
+            self.assertEqual(g.pair(earlier)["outcome"], "expired")
+            self.assertEqual(g.pair(later)["outcome"], "end")
+            self.assertEqual([(r["place"], r["balance"]) for r in g.rated()], [(1, 5), (2, 0), (2, 0), (2, 0)])
+            self.assertIn("Ваше место: 2", Interface(g, 3, 0).ranking(0).text)
+            results = g.all("SELECT payload FROM outbox WHERE kind='final'")
+            self.assertEqual(len(results), 4)
+            self.assertIn("Псевдоним 2", json.loads(results[0]["payload"])["parts"][0])
+            self.assertFalse(g.match())
+            with self.assertRaises(Refused):
+                g.answer(2, later, "no")
+
+    def test_new_registration_updates_full_completion(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c, START - 1)
+            g.start_game(ADMIN)
+            a = self.register(g, 1)
+            b = self.register(g, 2)
+            self.assertFalse(g.has_completed(a))
+            self.assertEqual(g.participant(a)["status"], "queued")
+            pair = g.assign(a, b)
+            g.answer(1, pair, g.assignment(pair, a)["correct"])
+            g.answer(2, pair, g.assignment(pair, b)["correct"])
+            self.assertEqual(g.participant(a)["status"], "completed")
+            c = self.register(g, 3)
+            self.assertFalse(g.has_completed(a))
+            self.assertEqual(g.participant(a)["status"], "queued")
+
+    def test_registration_dialog_without_administrator(self):
+        app = self.app
+
+        def message(event, body):
+            return types.Update.de_json({"update_id": event, "message": {
+                "message_id": event, "date": START - 5, "from": {"id": 1, "is_bot": False, "first_name": "Участник"},
+                "chat": {"type": "private", "id": 1}, "text": body,
+            }})
+
+        _, view = app.process(message(1, "/start"), START - 5)
+        self.assertIn(t("rules.quick"), view.text)
+        self.assertIn(t("profile.ask_alias"), view.text)
+        _, view = app.process(message(2, "Хвоя"), START - 5)
+        self.assertIn(t("profile.ask_description"), view.text)
+        _, view = app.process(message(3, "Ношу зимний значок на рюкзаке"), START - 5)
+        self.assertIn(t("profile.ask_class"), view.text)
+        _, view = app.process(message(4, "9 а"), START - 5)
+        self.assertIn(t("profile.ask_name"), view.text)
+        skip_name = self.callback(1, 5, view.rows[0][0][1])
+        _, view = app.process(skip_name, START - 5)
+        self.assertEqual(app.process(skip_name, START - 5), (None, None))
+        self.assertIn(t("profile.preview"), view.text)
+        self.assertIn(t("profile.name_missing"), view.text)
+        _, view = app.process(self.callback(1, 7, view.rows[0][0][1]), START - 5)
+        self.assertIn(t("admission.approved"), view.text)
+        self.assertIn(((t("buttons.edit_profile"), "form"),), view.rows)
+        _, welcome = app.process(message(6, "/start"), START - 5)
+        self.assertIn(t("rules.quick"), welcome.text)
+        self.assertNotIn(t("profile.ask_alias"), welcome.text)
+        _, view = app.process(self.callback(1, 10, "task"), START)
+        self.assertIn(t("status.waiting_for_start"), view.text)
+
+    def test_profile_draft_and_edit(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c, START - 101)
+            g.user(1)
+            ui = Interface(g, 1, 1)
+            self.assertIn(t("profile.ask_alias"), ui.on_text("/start").text)
+            ui.on_text("Лёд")
+            self.assertIn(t("profile.ask_description"), ui.on_text("/start").text)
+            ui.on_text("Серый шарф и белый рюкзак")
+            with self.assertRaises(Refused):
+                ui.on_text("8АБ")
+            ui.on_text("10А")
+            preview = ui.on_text("Саша")
+            ui.on_callback(preview.rows[0][0][1])
+            self.assertEqual(g.season()["state"], "preparation")
+            self.assertEqual(g.person(1)["admission"], "approved")
+            self.assertEqual(g.person(1)["name"], "Саша")
+
+            def choose(field):
+                view = ui.on_callback("form")
+                self.assertIn(t("profile.choose_field"), view.text)
+                self.assertEqual(sum(row[0][1].startswith("edit_field:") for row in view.rows), 4)
+                choice = next(row[0][1] for row in view.rows if row[0][1].endswith(f":{field}"))
+                return ui.on_callback(choice)
+
+            expected = {"alias": "Лёд", "description": "Серый шарф и белый рюкзак", "class": "10А", "name": "Саша"}
+            for field, value, saved in (("alias", "Мороз", "Мороз"),
+                                        ("description", "Чёрная куртка и зелёный шарф", "Чёрная куртка и зелёный шарф"),
+                                        ("class", "11 б", "11Б")):
+                with self.subTest(field=field):
+                    choose(field)
+                    result = ui.on_text(value)
+                    self.assertIn(t("profile.field_saved"), result.text)
+                    expected[field] = saved
+                    self.assertEqual({key: g.person(1)[key] for key in expected}, expected)
+            prompt = choose("name")
+            clear_name = prompt.rows[0][0][1]
+            ui.on_callback(clear_name)
+            expected["name"] = ""
+            self.assertEqual({key: g.person(1)[key] for key in expected}, expected)
+            with self.assertRaises(Refused):
+                ui.on_callback(clear_name)
+
+            choose("class")
+            with self.assertRaises(Refused):
+                ui.on_text("11АБ")
+            self.assertEqual(g.person(1)["class"], "11Б")
+            ui.on_text("12A")
+            self.assertEqual(g.person(1)["class"], "12A")
+
+    def test_class_checks_format_without_whitelist(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            for label, expected in (("8ё", "8Ё"), (" 12 z ", "12Z"), ("9 а", "9А")):
+                self.assertEqual(game.class_label(label), expected)
+            for label in ("9", "А9", "9АБ", "9-А", "9\nА", "9🙂"):
+                with self.subTest(label=label), self.assertRaises(Refused):
+                    game.class_label(label)
+
+    def test_player_history_shows_own_results_and_has_pages(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            player, *partners = self.roster(game, 7)
+            first = game.assign(player, partners[0])
+            game.skip(2, first)
+            second = game.assign(player, partners[1])
+            game.break_pair(ADMIN, second, "Смена пары", False)
+            third = game.assign(player, partners[2])
+            info = game.assignment(third, player)
+            wrong = next(token for token, _ in json.loads(info["options"]) if token != info["correct"])
+            game.answer(1, third, wrong)
+            current = game.assign(player, partners[3])
+            unrelated = game.assign(partners[4], partners[5])
+            ui = Interface(game, 1, 0)
+            front = ui.on_callback("task_history:0")
+            back = ui.on_callback("task_history:1")
+            self.assertIn(t("task.active_history"), front.text)
+            self.assertIn(t("task.history_delta", points=-10), front.text)
+            self.assertIn(t("task.history_delta", points=5), back.text)
+            self.assertIn(game.assignment(current, player)["description"], front.text)
+            self.assertNotIn(game.participant(partners[3])["alias"], front.text)
+            self.assertNotIn(game.assignment(unrelated, partners[4])["description"], front.text + back.text)
+            self.assertFalse(any(phrase in front.text + back.text for phrase in self.c.phrases))
+            self.assertIn(((t("buttons.next"), "task_history:1"),), front.rows)
+            with self.assertRaises(Refused):
+                ui.on_callback(f"task_history:{player}:0")
+
+    def test_only_admin_buttons_open_and_finish_season(self):
+        later = START + 365 * 24 * 3600
+        _, view = self.app.process(self.callback(ADMIN, 1, "admin"), later)
+        self.assertIn(((t("buttons.start_game"), "start_game:1"),), view.rows)
+        _, result = self.app.process(self.callback(11, 2, "start_game:1"), later)
+        self.assertEqual(result, t("errors.admin_required"))
+        with transaction(self.db) as db:
+            game = Game(db, self.c, later)
+            self.assertFalse(game.advance())
+            self.assertEqual(game.season()["state"], "preparation")
+        _, view = self.app.process(self.callback(ADMIN, 3, "start_game:1"), later)
+        self.assertIn(((t("buttons.finish_season"), "finish_season:1"),), view.rows)
+        _, result = self.app.process(self.callback(11, 4, "finish_season:1"), later)
+        self.assertEqual(result, t("errors.admin_required"))
+        _, view = self.app.process(self.callback(ADMIN, 5, "finish_season:1"), later)
+        self.assertIn(t("status.ended"), view.text)
+        _, result = self.app.process(self.callback(ADMIN, 6, "finish_season:1"), later)
+        self.assertEqual(result, t("errors.finish_unavailable"))
+        _, result = self.app.process(self.callback(ADMIN, 7, "start_game:1"), later)
+        self.assertEqual(result, t("errors.season_already_started"))
+
+    def test_admin_can_open_panel_from_profile_draft(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            game.user(ADMIN)
+            game.user(1)
+            admin = Interface(game, ADMIN, 1)
+            player = Interface(game, 1, 2)
+            shortcut = ((t("buttons.admin"), "admin"),)
+            self.assertIn(shortcut, admin.on_text("/start").rows)
+            self.assertNotIn(shortcut, player.on_text("/start").rows)
+            draft = admin.get_dialog()
+            panel = admin.on_callback("admin")
+            self.assertIn(((t("buttons.start_game"), "start_game:1"),), panel.rows)
+            self.assertEqual(admin.get_dialog(), draft)
+            with self.assertRaises(Refused):
+                player.on_text("/admin")
+
+    def test_new_season_archives_results_and_keeps_profiles(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            a, b, exited, removed = self.roster(game, 4)
+            pair = game.assign(a, b)
+            game.skip(2, pair)
+            game.participation(3, "exit", None)
+            game.disqualify(ADMIN, removed, "Нарушение правил", None)
+            game.finish(ADMIN)
+            profile = dict(game.participant(a))
+            self.assertEqual(game.stats(exited)["balance"], 0)
+        _, refused = self.app.process(self.callback(1, 21, "new_season:1"), START)
+        self.assertEqual(refused, t("errors.admin_required"))
+        _, panel = self.app.process(self.callback(ADMIN, 22, "new_season:1"), START)
+        self.assertIn("season-1-", panel.text)
+        archives = list((self.db.parent / "archives").glob("*.json"))
+        self.assertEqual(len(archives), 1)
+        raw = archives[0].read_text()
+        archived = json.loads(raw)
+        self.assertFalse(any(phrase in raw for phrase in self.c.phrases))
+        self.assertEqual(archives[0].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(archived["participants"]), 4)
+        self.assertEqual(archived["ranking"][0]["balance"], 5)
+        self.assertEqual(archived["participants"][0]["pair_history"][0]["id"], pair)
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            game.initialize()
+            self.assertEqual(game.season()["sequence"], 2)
+            self.assertEqual(game.season()["state"], "running")
+            self.assertEqual(game.season()["next_pairing"], START + self.c.match_interval_minutes * 60)
+            new_profile = game.person(1)
+            for key in ("name", "class", "alias", "description"):
+                self.assertEqual(new_profile[key], profile[key])
+            self.assertEqual(game.stats(new_profile["id"])["balance"], 0)
+            self.assertEqual(game.assignment_history(new_profile["id"], 3, 0), [])
+            self.assertIsNone(game.active(new_profile["id"]))
+            self.assertIsNone(game.person(3))
+            self.assertIsNone(game.person(4))
+        _, stale = self.app.process(self.callback(ADMIN, 23, "finish_season:1"), START)
+        self.assertEqual(stale, t("errors.button_stale"))
+        _, old_rank = self.app.process(self.callback(1, 24, "season_rank:1:0"), START)
+        self.assertIn(t("ranking.own_place", place=1, balance=5), old_rank.text)
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            game.run("UPDATE outbox SET status='sent' WHERE kind NOT IN ('started','final')")
+        row, view = self.app.next_delivery(START)
+        self.assertEqual(row["kind"], "final")
+        self.assertIn(((t("ranking.final"), "season_rank:1:0"),), view.rows)
+
+    def test_archive_failure_does_not_create_new_season(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            self.roster(game, 1)
+            game.finish(ADMIN)
+        (self.db.parent / "archives").write_text("Не каталог")
+        _, result = self.app.process(self.callback(ADMIN, 31, "new_season:1"), START)
+        self.assertEqual(result, t("errors.season_archive_failed"))
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            self.assertEqual(game.season()["state"], "ended")
+            self.assertEqual(game.one("SELECT COUNT(*) FROM seasons")[0], 1)
+
+    def test_admin_list_includes_accounts_with_and_without_profiles(self):
+        config = replace(self.c, admins=frozenset({ADMIN, ADMIN + 1}))
+        with transaction(self.db) as db:
+            game = Game(db, config, START)
+            profile = self.register(game, ADMIN)
+            ui = Interface(game, ADMIN, 1)
+            panel = ui.on_callback("people:0")
+            buttons = {callback: label for row in panel.rows for label, callback in row}
+            self.assertIn("Администратор", buttons[f"person:{profile}"])
+            self.assertEqual(buttons[f"admin_account:{ADMIN + 1}"], t("admin.unregistered_admin", id=ADMIN + 1))
+            self.assertIsNone(game.person(ADMIN + 1))
+
+    def test_moderation_returns_active_profile_and_resubmission_is_automatic(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            a, b = self.roster(game, 2)
+            pair = game.assign(a, b)
+            game.user(ADMIN)
+            ui = Interface(game, ADMIN, 55)
+            ui.on_callback(f"changes:{a}")
+            confirmation = ui.on_text("Добавь ещё одну примету")
+            ui.on_callback(confirmation.rows[0][0][1])
+            self.assertEqual(game.pair(pair)["outcome"], "changes")
+            self.assertEqual([game.stats(pid)["balance"] for pid in (a, b)], [0, 0])
+            self.assertEqual(game.participant(a)["admission"], "changes")
+            notice = game.one("SELECT payload FROM outbox WHERE kind='changes' AND recipient=1")
+            self.assertEqual(json.loads(notice[0])["reason"], "Добавь ещё одну примету")
+            self.register(game, 1, "Ношу чёрную шапку и зелёный шарф")
+            self.assertTrue(game.eligible(game.participant(a)))
+            game.disqualify(ADMIN, a, "Нарушение правил", None)
+            self.assertNotIn(f"person:{a}", [cb for row in ui.people(0).rows for _, cb in row])
+
+    def test_start_notification_and_timed_batches(self):
+        config = replace(self.c, match_interval_minutes=30)
+        with transaction(self.db) as db:
+            game = Game(db, config, START)
+            a, b = self.register(game, 1), self.register(game, 2)
+            game.user(70)
+            game.user(71)
+            game.run("UPDATE users SET deliverable=0 WHERE telegram_id=71")
+            self.assertFalse(game.scheduled_pairing())
+            self.assertIsNone(game.active(a))
+            game.start_game(ADMIN)
+            notices = game.all("SELECT kind,recipient FROM outbox ORDER BY id")
+            self.assertEqual([tuple(row) for row in notices[:3]], [("started", 1), ("started", 2), ("started", 70)])
+            self.assertEqual(game.active(a)["id"], game.active(b)["id"])
+            c, d = self.register(game, 3), self.register(game, 4)
+            e, f = self.register(game, 5), self.register(game, 6)
+            game.assign(e, f, ADMIN)
+        with transaction(self.db) as db:
+            early = Game(db, config, START + 1799)
+            self.assertFalse(early.scheduled_pairing())
+            self.assertIsNone(early.active(c))
+            due = Game(db, config, START + 1800)
+            batch = due.scheduled_pairing()
+            self.assertEqual(len(batch), 1)
+            self.assertEqual(due.active(c)["id"], due.active(d)["id"])
+            self.assertFalse(due.scheduled_pairing())
+            self.assertEqual(due.season()["next_pairing"], START + 3600)
+            due.finish(ADMIN)
+            late = self.register(due, 7)
+            self.assertEqual(due.participant(late)["admission"], "approved")
+            self.assertFalse(due.scheduled_pairing())
+
+    def test_migration_preserves_accepted_players(self):
+        old_db = self.db.with_name("old.sqlite3")
+        schema = Path(__file__).resolve().parents[1] / "migrations" / "001_initial.sql"
+        with sqlite3.connect(old_db) as db:
+            db.executescript(schema.read_text(encoding="utf-8"))
+            db.execute("PRAGMA user_version=1")
+            db.execute("INSERT INTO seasons VALUES(?,?,?,?,?,?,?)",
+                       (self.c.id, START - 100, START, START + 500, self.c.zone.key, "1", "registration"))
+            for uid, admission in ((1, "approved"), (2, "pending")):
+                db.execute("INSERT INTO users(telegram_id,created_at) VALUES(?,?)", (uid, START - 99))
+                db.execute("""INSERT INTO participants(season,telegram_id,name,class,alias,description,description_key,admission)
+                              VALUES(?,?,?,?,?,?,?,?)""",
+                           (self.c.id, uid, "", "9А", str(uid), f"Описание {uid}", f"описание {uid}", admission))
+        migrate(old_db)
+        with transaction(old_db) as db:
+            game = Game(db, self.c, START + 501)
+            game.initialize()
+            game.advance()
+            self.assertEqual(game.season()["state"], "preparation")
+            self.assertEqual(game.person(1)["status"], "inactive")
+            self.assertEqual(game.person(2)["admission"], "approved")
+            game.start_game(ADMIN)
+            self.assertIsNotNone(game.active(game.person(1)["id"]))
+            self.assertEqual(game.one("SELECT COUNT(*) FROM roster")[0], 2)
+            self.assertNotIn("end", game.season().keys())
+            self.assertFalse(game.all("PRAGMA foreign_key_check"))
+
+    def test_admin_dialogs_audit_delivery_and_backup(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            a, b, c = self.roster(g, 3)
+            pair = g.assign(a, b, ADMIN)
+            g.user(ADMIN)
+            ui = Interface(g, ADMIN, 11)
+            ui.on_callback(f"break:{pair}")
+            confirmation = ui.on_text("Нужна модерация")
+            ui.on_callback(confirmation.rows[1][0][1])
+            self.assertFalse(g.compatible(a, b))
+            self.assertEqual(g.match(), [])
+            second_pair = g.assign(a, c, ADMIN)
+            ui.on_callback(f"dm:{b}")
+            confirmation = ui.on_text("Сообщение для участника")
+            ui.on_callback(confirmation.rows[0][0][1])
+            ui.on_callback(f"dq:{c}")
+            confirmation = ui.on_text("Подтверждённое нарушение")
+            ui.on_callback(confirmation.rows[0][0][1])
+            self.assertEqual(g.pair(second_pair)["outcome"], "dq")
+            self.assertEqual(g.participant(c)["status"], "dq")
+            dm = g.one("SELECT * FROM outbox WHERE kind='dm'")
+        self.app.delivery_result(dm, self.api_error(429, 17), START + 1)
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            dm = g.one("SELECT * FROM outbox WHERE kind='dm'")
+            self.assertEqual((dm["status"], dm["next_attempt"]), ("retry", START + 18))
+        self.app.delivery_result(dm, None, START + 18)
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            self.assertEqual(g.one("SELECT status FROM outbox WHERE kind='dm'")[0], "sent")
+            actions = [row[0] for row in g.all("SELECT action FROM audit ORDER BY id")]
+            self.assertEqual(actions, ["start_game", "manual_pair", "break", "manual_pair", "message",
+                                       "disqualify", "delivery", "delivery"])
+        backup = self.db.with_name("backup.sqlite3")
+        recovered = self.db.with_name("recovered.sqlite3")
+        copy_database(self.db, backup)
+        copy_database(backup, recovered)
+        with transaction(recovered) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ledger").fetchone()[0], 4)
+
+    def test_worker_actual_payload_and_telegram_error(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            a, b = self.roster(g, 2)
+            pair = g.assign(a, b)
+            a_phrase = g.assignment(pair, a)["phrase"]
+        _, preview = self.app.next_delivery(START + 1)
+        self.assertIn(a_phrase, preview.text)
+        self.assertIn(f"choose:{pair}", preview.markup().to_json())
+        # Direct delivery uses the current clock. Bring the test DB schedule to that clock.
+        self.app.next_delivery = Mock(side_effect=[self.app.next_delivery(START + 1), None])
+        self.telegram.send_message.side_effect = self.api_error(403)
+        self.app.deliver()
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            self.assertEqual(g.one("SELECT deliverable FROM users WHERE telegram_id=1")[0], 0)
+            self.assertEqual(g.one("SELECT status FROM outbox WHERE recipient=1")[0], "undeliverable")
+            self.assertEqual(g.one("SELECT COUNT(*) FROM ledger")[0], 0)
+
+    def test_confirmed_answer_edits_telegram_message(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            a, b = self.roster(g, 2)
+            pair = g.assign(a, b)
+            answer = g.assignment(pair, a)["correct"]
+        update = self.callback(1, 100, f"ans:{pair}:{answer}")
+        self.app.reply(update, *self.app.process(update, START + 1))
+        self.telegram.answer_callback_query.assert_called_once()
+        message = self.telegram.edit_message_text.call_args
+        self.assertIn("Ожидаем", message.args[0])
+        self.assertNotIn("ans:", message.kwargs["reply_markup"].to_json())
+
+    def test_text_catalog_matches_template_calls(self):
+        project = Path(__file__).resolve().parents[1]
+        for filename in ("app.py", "game.py", "ui.py"):
+            tree = ast.parse((project / filename).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "t":
+                    with self.subTest(file=filename, line=node.lineno, key=node.args[0].value):
+                        self.assertIsInstance(t(node.args[0].value, **{arg.arg: 1 for arg in node.keywords}), str)
+
+    def test_bank_change_leaves_active_assignments_intact(self):
+        new_bank = tuple(f"Новая фраза {number}" for number in range(20))
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            a, b, c, d = self.roster(game, 4)
+            old_pair = game.assign(a, b)
+            original = dict(game.assignment(old_pair, a))
+
+            updated = Game(db, replace(self.c, phrases=new_bank), START + 1)
+            updated.initialize()
+            new_pair = updated.assign(c, d)
+
+            self.assertEqual(dict(updated.assignment(old_pair, a)), original)
+            self.assertEqual(updated.answer(1, old_pair, original["correct"]), "waiting")
+            fresh = updated.assignment(new_pair, c)
+            self.assertIn(fresh["phrase"], new_bank)
+            self.assertTrue(all(phrase in new_bank for _, phrase in json.loads(fresh["options"])))
+
+
+if __name__ == "__main__":
+    unittest.main()

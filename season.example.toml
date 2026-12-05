@@ -1,0 +1,9 @@
+approved_for_launch = false
+id = "winter-2026"
+version = "1"
+zone = "Europe/Moscow"
+activity_hours = 72
+retry_hours = 72
+protected_meetings = 5
+# От 30 до 120 минут между автоматическими подборами.
+match_interval_minutes = 60
