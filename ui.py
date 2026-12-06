@@ -289,7 +289,9 @@ class Interface:
         person = self.linked()
         rows = []
         if self.g.season()["state"] == "running" and person["status"] not in {"exited", "dq", "completed", "ended"}:
-            if person["admission"] == "approved" and person["status"] != "absent":
+            if person["status"] == "absent":
+                rows.append(button(t("buttons.return_from_absence"), "return_from_absence"))
+            elif person["admission"] == "approved":
                 rows.append(button(t("buttons.set_absence"), "absence"))
             rows.append(button(t("buttons.exit"), "exit"))
         rows.append(button(t("buttons.menu"), "home"))
@@ -573,7 +575,8 @@ class Interface:
             raise Refused(t("errors.button_stale"))
         command, *args = raw.split(":")
         counts = {"home": 0, "task": 0, "profile": 0, "rules": 0, "participation": 0, "form": 0,
-                  "absence": 0, "exit": 0, "rank": 1, "task_history": 1, "choose": 1, "ans": 2, "skip": 1, "skip_ok": 2,
+                  "absence": 0, "return_from_absence": 0, "exit": 0, "rank": 1, "task_history": 1,
+                  "choose": 1, "ans": 2, "skip": 1, "skip_ok": 2,
                   "no_name": 1, "edit_field": 2, "clear_name": 1, "ok": 1, "admin": 0,
                   "people": 1, "pairs": 1, "delivery": 1, "person": 1,
                   "start_game": 1, "finish_season": 1, "new_season": 1, "season_rank": 2, "admin_account": 1,
@@ -603,6 +606,10 @@ class Interface:
             raise Refused(t("errors.button_stale"))
         if command in {"absence", "exit"}:
             return self.participation_confirm(command)
+        if command == "return_from_absence":
+            self.g.return_from_absence(self.uid)
+            self.clear()
+            return self.participation()
         if command == "rank":
             return self.ranking(self.number(args[0]))
         if command == "season_rank":

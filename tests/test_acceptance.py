@@ -16,7 +16,7 @@ from telebot.apihelper import ApiTelegramException
 from app import Application, copy_database
 from config import Config
 from copy_text import t
-from game import Game, PAIR_SECONDS, Refused, SKIP_SECONDS, form_revision, migrate, transaction
+from game import Game, PAIR_SECONDS, Refused, SKIP_SECONDS, migrate, transaction
 from ui import Interface
 
 START = 1_800_000_000
@@ -184,7 +184,7 @@ class Acceptance(unittest.TestCase):
     def test_pair_closure_notifies_both_players_for_every_outcome(self):
         outcomes = {
             "success": (10, 10), "wrong": (-10, 0), "skip": (0, 5), "absence": (0, 0),
-            "exit": (0, 0), "break": (0, 0), "dq": (0, 0), "changes": (0, 0),
+            "exit": (0, 0), "break": (0, 0), "dq": (0, 0),
             "expired": (0, 0), "end": (0, 0),
         }
         expected = {}
@@ -213,8 +213,6 @@ class Acceptance(unittest.TestCase):
                         game.break_pair(ADMIN, pair_id, "Тест", False)
                     case "dq":
                         game.disqualify(ADMIN, a, "Тест", pair_id)
-                    case "changes":
-                        game.request_changes(ADMIN, a, "Тест", form_revision(game.participant(a)), 77)
                     case "expired":
                         game.now += PAIR_SECONDS
                         game.advance()
@@ -578,18 +576,52 @@ class Acceptance(unittest.TestCase):
             pair = game.assign(a, b)
             game.user(ADMIN)
             ui = Interface(game, ADMIN, 55)
+            player = Interface(game, 1, 56)
+            self.assertIn(((t("buttons.edit_profile"), "form"),), player.profile().rows)
             ui.on_callback(f"changes:{a}")
             confirmation = ui.on_text("Добавь ещё одну примету")
             ui.on_callback(confirmation.rows[0][0][1])
-            self.assertEqual(game.pair(pair)["outcome"], "changes")
+            self.assertIsNone(game.pair(pair)["closed"])
+            self.assertEqual(game.active(a)["id"], pair)
+            self.assertEqual(game.active(b)["id"], pair)
+            self.assertFalse(game.one("SELECT 1 FROM outbox WHERE kind='pair_closed'"))
             self.assertEqual([game.stats(pid)["balance"] for pid in (a, b)], [0, 0])
             self.assertEqual(game.participant(a)["admission"], "changes")
             notice = game.one("SELECT payload FROM outbox WHERE kind='changes' AND recipient=1")
             self.assertEqual(json.loads(notice[0])["reason"], "Добавь ещё одну примету")
-            self.register(game, 1, "Ношу чёрную шапку и зелёный шарф")
+            self.assertEqual(game.answer(1, pair, game.assignment(pair, a)["correct"]), "waiting")
+            old_description = game.assignment(pair, b)["description"]
+            options = player.on_callback("form")
+            callback = next(action for row in options.rows for _, action in row if action.endswith(":description"))
+            player.on_callback(callback)
+            player.on_text("Ношу чёрную шапку и зелёный шарф")
+            self.assertEqual(game.participant(a)["admission"], "approved")
+            self.assertEqual(game.active(a)["id"], pair)
+            self.assertEqual(game.assignment(pair, b)["description"], old_description)
+            game.skip(2, pair)
             self.assertTrue(game.eligible(game.participant(a)))
             game.disqualify(ADMIN, a, "Нарушение правил", None)
             self.assertNotIn(f"person:{a}", [cb for row in ui.people(0).rows for _, cb in row])
+
+    def test_player_can_return_early_after_marking_absent(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            a, b = self.roster(game, 2)
+            player = Interface(game, 1, 1)
+            pair = game.assign(a, b)
+            confirmation = player.on_callback("absence")
+            view = player.on_callback(confirmation.rows[0][0][1])
+            self.assertIn(((t("buttons.return_from_absence"), "return_from_absence"),), view.rows)
+            midnight = game.participant(a)["absent_until"]
+            player.on_callback("return_from_absence")
+            self.assertLess(game.now, midnight)
+            self.assertIsNone(game.participant(a)["absent_until"])
+            self.assertTrue(game.eligible(game.participant(a)))
+            self.assertIsNone(game.active(a))
+            self.assertEqual(game.pair(pair)["outcome"], "absence")
+            self.assertFalse(game.compatible(a, b))
+            with self.assertRaises(Refused):
+                player.on_callback("return_from_absence")
 
     def test_start_notification_and_timed_batches(self):
         config = replace(self.c, match_interval_minutes=30)

@@ -205,7 +205,7 @@ class Game:
 
     def check_form(self, telegram_id):
         person = self.person(telegram_id)
-        if person and person["status"] in {"exited", "dq", "paired"}:
+        if person and person["status"] in {"exited", "dq"}:
             raise Refused(t("errors.profile_edit_unavailable"))
         return person
 
@@ -285,12 +285,9 @@ class Game:
             raise Refused(t("errors.profile_unavailable"))
         if revision != form_revision(person):
             raise Refused(t("errors.profile_changed"))
-        pair = self.active(person_id)
         self.run("UPDATE participants SET admission='changes' WHERE id=?", person_id)
-        if person["status"] in {"paired", "queued", "completed"}:
+        if person["status"] in {"queued", "completed"}:
             self.set_status(person_id, "inactive")
-        if pair:
-            self.close(pair, "changes", person_id)
         self.enqueue("changes", person["telegram_id"], person_id, {"reason": reason},
                      f"changes:{event}", admin)
         self.audit(admin, "changes", person_id, reason)
@@ -490,6 +487,17 @@ class Game:
         self.close(pair, "break", forbid_repeat=forbid)
         self.audit(admin, "break", pair_id, reason, t("admin.repeat_forbidden") if forbid else t("admin.repeat_allowed"))
 
+    def return_from_absence(self, telegram_id):
+        person = self.person(telegram_id)
+        if self.season()["state"] != "running" or not person or person["status"] != "absent":
+            raise Refused(t("errors.return_unavailable"))
+        self.resume_participation(person["id"], self.now)
+
+    def resume_participation(self, person_id, joined):
+        self.run("UPDATE participants SET absent_until=NULL WHERE id=?", person_id)
+        self.set_status(person_id, "inactive")
+        self.queue(person_id, joined)
+
     def disqualify(self, admin, pid, reason, expected_pair):
         self.admin(admin)
         person = self.participant(pid)
@@ -614,9 +622,7 @@ class Game:
         resumed = self.all("""SELECT id,absent_until FROM participants WHERE season=? AND status='absent'
                               AND absent_until<=?""", self.id, self.now)
         for row in resumed:
-            self.run("UPDATE participants SET absent_until=NULL WHERE id=?", row["id"])
-            self.set_status(row["id"], "inactive")
-            self.queue(row["id"], row["absent_until"])
+            self.resume_participation(row["id"], row["absent_until"])
         return bool(resumed or due)
 
     def finish(self, admin):
