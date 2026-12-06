@@ -127,6 +127,13 @@ class Game:
         if reachable:
             self.run("UPDATE users SET deliverable=1 WHERE telegram_id=?", telegram_id)
 
+    def set_username(self, telegram_id, username):
+        if username:
+            self.run("""UPDATE users SET username=NULL,username_checked_at=NULL
+                        WHERE username=? AND telegram_id<>?""", username, telegram_id)
+        self.run("UPDATE users SET username=?,username_checked_at=? WHERE telegram_id=?",
+                 username or None, self.now, telegram_id)
+
     def person(self, telegram_id):
         return self.one("SELECT * FROM participants WHERE season=? AND telegram_id=?", self.id, telegram_id)
 

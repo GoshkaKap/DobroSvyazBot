@@ -64,6 +64,7 @@ class Application:
                 return None, None
 
             g.user(uid)
+            g.set_username(uid, sender.username)
             if membership:
                 status = membership.new_chat_member.status
                 if status in {"kicked", "member"}:
@@ -232,6 +233,43 @@ class Application:
                 LOG.error("Фоновая обработка: %s", type(error).__name__)
             self.stop.wait(1)
 
+    def refresh_usernames(self):
+        with transaction(self.path) as db:
+            g = Game(db, self.config)
+            users = g.all("""SELECT telegram_id FROM users WHERE username_checked_at IS NULL
+                             AND deliverable=1 ORDER BY telegram_id LIMIT 20""")
+        for user in users:
+            if self.stop.is_set():
+                break
+            uid = user["telegram_id"]
+            try:
+                chat = self.bot.get_chat(uid)
+            except API_ERRORS as error:
+                code, _, retry = telegram_error(error)
+                if code not in {400, 403}:
+                    return max(TICK_SECONDS, retry)
+                # Чат недоступен. Следующее сообщение пользователя обновит имя.
+                with transaction(self.path) as db:
+                    db.execute("""UPDATE users SET username_checked_at=0
+                                  WHERE telegram_id=? AND username_checked_at IS NULL""", (uid,))
+                continue
+            with transaction(self.path) as db:
+                g = Game(db, self.config)
+                if g.one("SELECT 1 FROM users WHERE telegram_id=? AND username_checked_at IS NULL", uid):
+                    g.set_username(uid, chat.username)
+            if self.stop.wait(0.1):
+                break
+        return TICK_SECONDS
+
+    def username_worker(self):
+        while not self.stop.is_set():
+            try:
+                delay = self.refresh_usernames()
+            except sqlite3.Error as error:
+                LOG.error("Проверка Telegram-имён: %s", type(error).__name__)
+                delay = TICK_SECONDS
+            self.stop.wait(delay)
+
     def run(self):
         if self.bot.get_webhook_info().url:
             raise ValueError("Для long polling сначала отключите действующий webhook")
@@ -245,6 +283,7 @@ class Application:
                 LOG.info("Меню администратора: %s", telegram_error(error)[1])
         worker = threading.Thread(target=self.worker)
         worker.start()
+        threading.Thread(target=self.username_worker, daemon=True).start()
         offset = None
         try:
             while True:

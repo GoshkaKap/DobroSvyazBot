@@ -1,5 +1,6 @@
 """Диалоги, карточки и кнопки Telegram."""
 import json
+import re
 import secrets
 from typing import NamedTuple
 
@@ -426,16 +427,18 @@ class Interface:
             raise Refused(t("errors.profile_unavailable"))
         stats = self.g.stats(pid)
         pair = self.g.active(pid)
-        usable = self.g.one("SELECT deliverable FROM users WHERE telegram_id=?", person["telegram_id"])[0]
+        account = self.g.one("SELECT deliverable,username FROM users WHERE telegram_id=?", person["telegram_id"])
         def percentage(key):
             return round(100 * stats[key] / max(1, stats["assigned"]))
         text = (t("admin.person_card",
                   fields=self.form_summary(person), telegram_id=person['telegram_id'],
                   admission=ADMISSION[person['admission']], participation=self.status(person),
-                  delivery=t("delivery.available") if usable else t("delivery.unavailable"),
+                  delivery=t("delivery.available") if account["deliverable"] else t("delivery.unavailable"),
                   balance=stats['balance'], pairs=stats['assigned'], meetings=stats['successes'],
                   skips=stats['skips'], skip_rate=percentage('skips'), errors=stats['errors'],
                   error_rate=percentage('errors'),))
+        if account["username"]:
+            text += t("admin.telegram_username", username=account["username"])
         if person["last_skip"] is not None:
             text += t("admin.last_skip", date=self.g.date(person['last_skip']))
         if person["telegram_id"] in self.g.c.admins:
@@ -454,6 +457,25 @@ class Interface:
             rows.append(button(t("buttons.disqualify"), f"dq:{pid}"))
         rows.append(button(t("buttons.people"), "people:0"))
         return View(text, tuple(rows))
+
+    def search_username(self, value):
+        self.g.admin(self.uid)
+        if not re.fullmatch(r"@[A-Za-z0-9_]{1,32}", value):
+            raise Refused(t("validation.username_format"))
+        row = self.g.one("SELECT telegram_id FROM users WHERE username=?", value[1:])
+        if row:
+            uid = row["telegram_id"]
+            person = self.g.person(uid)
+            if person:
+                return self.participant(person["id"])
+            request = self.g.one("""SELECT id FROM readmission_requests
+                                    WHERE season=? AND telegram_id=? AND status='pending'""", self.g.id, uid)
+            if request:
+                return self.readmission_review(request["id"])
+            text = t("admin.username_no_profile", username=value)
+        else:
+            text = t("admin.username_unknown", username=value)
+        return View(text, (button(t("buttons.search"), "search"), button(t("buttons.people"), "people:0")))
 
     def history(self, pid, page):
         if not self.g.participant(pid):
@@ -572,6 +594,8 @@ class Interface:
         if step in {"search_text", "write_dm", "break_reason", "dq_reason", "changes_reason"}:
             self.g.admin(self.uid)
             if step == "search_text":
+                if text.startswith("@"):
+                    return self.search_username(text)
                 if not 1 <= len(text) <= 80:
                     raise Refused(t("validation.search_length"))
                 self.dialog("search", {"query": normalize(text)})

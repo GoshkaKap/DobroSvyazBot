@@ -805,6 +805,47 @@ class Acceptance(unittest.TestCase):
         with transaction(self.db) as db:
             self.assertEqual(Game(db, self.c).readmission(request_id)["status"], "approved")
 
+    def test_exact_telegram_username_lookup_is_admin_only(self):
+        def message(uid, event, body, username=None):
+            user = {"id": uid, "is_bot": False, "first_name": "Участник"}
+            if username:
+                user["username"] = username
+            return types.Update.de_json({"update_id": event, "message": {
+                "message_id": event, "date": 1, "from": user,
+                "chat": {"type": "private", "id": uid}, "text": body,
+            }})
+
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            self.register(game, 1)
+        _, public = self.app.process(message(1, 601, "/start", "Real_Handle"), START)
+        self.assertNotIn("Real_Handle", public.text)
+        self.app.process(message(2, 602, "/start", "No_Profile"), START)
+        self.app.process(self.callback(ADMIN, 603, "search"), START)
+        _, found = self.app.process(message(ADMIN, 604, "@rEaL_hAnDlE"), START)
+        self.assertIn(t("admin.telegram_username", username="Real_Handle"), found.text)
+        _, no_profile = self.app.process(message(ADMIN, 605, "@No_Profile"), START)
+        self.assertEqual(no_profile.text, t("admin.username_no_profile", username="@No_Profile"))
+        _, partial = self.app.process(message(ADMIN, 606, "@Real"), START)
+        self.assertEqual(partial.text, t("admin.username_unknown", username="@Real"))
+        _, denied = self.app.process(self.callback(1, 607, "search"), START)
+        self.assertEqual(denied, t("errors.admin_required"))
+        self.app.process(message(1, 608, "/start"), START)
+        _, removed = self.app.process(message(ADMIN, 609, "@Real_Handle"), START)
+        self.assertEqual(removed.text, t("admin.username_unknown", username="@Real_Handle"))
+
+    def test_username_backfill_for_existing_player(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            pid = self.register(game, 1)
+        self.telegram.get_chat.return_value.username = "Existing_Player"
+        self.app.refresh_usernames()
+        self.telegram.get_chat.assert_called_once_with(1)
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            admin = Interface(game, ADMIN, 1)
+            self.assertEqual(admin.search_username("@existing_player"), admin.participant(pid))
+
     def test_previous_season_removal_also_requires_readmission(self):
         with transaction(self.db) as db:
             game = Game(db, self.c)
