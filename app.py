@@ -153,6 +153,21 @@ class Application:
                 case "changes":
                     view = View(t("notifications.request_changes", reason=data["reason"]),
                                 (button(t("buttons.edit_profile"), "form"),))
+                case "removed":
+                    view = View(t("readmission.removed"), (button(t("buttons.send_profile"), "form"),))
+                case "readmission":
+                    request = g.readmission(row["object_id"])
+                    if (g.id != current_id or row["recipient"] not in g.c.admins or
+                            not request or request["status"] != "pending"):
+                        g.run("UPDATE outbox SET status='obsolete' WHERE id=?", row["id"])
+                        view = None
+                    else:
+                        view = ui.readmission_review(row["object_id"])
+                case "readmission_result":
+                    text = t("readmission.approved") if data["approved"] else t("readmission.denied")
+                    view = View(text, (button(t("buttons.menu"), "home"),))
+                case "correction_approved":
+                    view = View(t("correction.approved"), (button(t("buttons.task"), "task"),))
                 case _:
                     view = View(t("notifications.admin_message", message=data['text']), (button(t("buttons.menu"), "home"),))
             return row, view

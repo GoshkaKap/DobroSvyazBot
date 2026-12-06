@@ -179,8 +179,8 @@ class Game:
             raise Refused(t("errors.admin_required"))
 
     def audit(self, admin, action, target, reason="", result=t("admin.audit_success")):
-        self.run("INSERT INTO audit(season,admin,action,target,reason,happened,result) VALUES(?,?,?,?,?,?,?)",
-                 self.id, admin, action, target, reason, self.now, result)
+        return self.run("INSERT INTO audit(season,admin,action,target,reason,happened,result) VALUES(?,?,?,?,?,?,?)",
+                        self.id, admin, action, target, reason, self.now, result).lastrowid
 
     def enqueue(self, kind, recipient, object_id, payload, event_key, admin=None):
         self.run("""INSERT INTO outbox(season,kind,recipient,object_id,event_key,payload,next_attempt,admin)
@@ -203,11 +203,24 @@ class Game:
                      person_id, self.now if joined is None else joined,
                      self.now if auto_after is None else auto_after)
 
-    def check_form(self, telegram_id):
+    def check_form(self, telegram_id, *, allow_readmission=False):
         person = self.person(telegram_id)
-        if person and person["status"] in {"exited", "dq"}:
+        if person and person["admission"] == "pending" and person["status"] != "dq":
+            raise Refused(t("correction.pending"))
+        if person and (person["status"] == "exited" or (person["status"] == "dq" and not allow_readmission)):
             raise Refused(t("errors.profile_edit_unavailable"))
         return person
+
+    def needs_readmission(self, telegram_id):
+        latest = self.one("""SELECT p.status FROM participants p JOIN seasons s ON s.id=p.season
+                             WHERE p.telegram_id=? AND s.series=? ORDER BY s.sequence DESC LIMIT 1""",
+                          telegram_id, self.c.id)
+        return bool(latest and latest["status"] == "dq")
+
+    def readmission_status(self, telegram_id):
+        row = self.one("""SELECT status FROM readmission_requests WHERE season=? AND telegram_id=? AND kind='readmission'
+                          ORDER BY id DESC LIMIT 1""", self.id, telegram_id)
+        return row["status"] if row else None
 
     def class_label(self, value):
         match = re.fullmatch(r"([0-9]+)[ \t]*([А-Яа-яЁёA-Za-z])", value.strip())
@@ -217,24 +230,100 @@ class Game:
         return number + letter.upper()
 
     def save_form(self, telegram_id, data):
-        self.check_form(telegram_id)
+        person = self.check_form(telegram_id, allow_readmission=True)
+        if person and person["status"] != "dq" and person["admission"] == "changes":
+            raise Refused(t("correction.edit_required"))
         name, alias, description = (data.get(key, "").strip() for key in ("name", "alias", "description"))
         label = self.class_label(data["class"])
         validate_form_field("alias", alias)
         validate_form_field("description", description)
         if name:
             validate_form_field("name", name)
+        if self.needs_readmission(telegram_id):
+            self.submit_readmission(telegram_id, {"name": name, "class": label, "alias": alias, "description": description})
+            return False
+        self.store_profile(telegram_id, name, label, alias, description)
+        return True
+
+    def store_profile(self, telegram_id, name, label, alias, description):
         self.write_profile("""INSERT INTO participants(season,telegram_id,name,class,alias,alias_key,description,
                                 description_key,admission,approved_at)
                             VALUES(?,?,?,?,?,?,?,?,'approved',?) ON CONFLICT(season,telegram_id) DO UPDATE SET
                             name=excluded.name,class=excluded.class,alias=excluded.alias,alias_key=excluded.alias_key,
                             description=excluded.description,description_key=excluded.description_key,
                             admission=excluded.admission,
+                            absent_until=CASE WHEN participants.status='dq' THEN NULL ELSE participants.absent_until END,
+                            status=CASE WHEN participants.status='dq' THEN 'inactive' ELSE participants.status END,
                             approved_at=COALESCE(participants.approved_at,excluded.approved_at)""",
                            self.id, telegram_id, name, label, alias, normalize(alias), description,
                            normalize(description), self.now)
         if self.season()["state"] == "running":
             self.admit(self.person(telegram_id)["id"])
+
+    def submit_readmission(self, telegram_id, profile):
+        status = self.readmission_status(telegram_id)
+        if status != "approved" and status is not None:
+            raise Refused(t("readmission.pending") if status == "pending" else t("readmission.denied"))
+        for field in ("alias", "description"):
+            key = normalize(profile[field])
+            if field == "alias" and self.one("SELECT 1 FROM participants WHERE season=? AND telegram_id<>? AND alias_key=?",
+                                            self.id, telegram_id, key):
+                raise Refused(t("errors.duplicate_alias"))
+            if field == "description" and self.one("SELECT 1 FROM participants WHERE season=? AND telegram_id<>? AND description_key=?",
+                                                   self.id, telegram_id, key):
+                raise Refused(t("errors.duplicate_description"))
+        self.enqueue_review(telegram_id, profile, "readmission")
+
+    def enqueue_review(self, telegram_id, profile, kind):
+        request = self.run("INSERT INTO readmission_requests(season,telegram_id,profile,kind) VALUES(?,?,?,?)",
+                           self.id, telegram_id, json.dumps(profile, ensure_ascii=False), kind).lastrowid
+        for admin in sorted(self.c.admins - {telegram_id}):
+            if self.one("SELECT 1 FROM users WHERE telegram_id=? AND deliverable=1", admin):
+                self.enqueue("readmission", admin, request, {}, f"readmission:{request}:{admin}")
+
+    def readmission(self, request_id):
+        return self.one("SELECT * FROM readmission_requests WHERE season=? AND id=?", self.id, request_id)
+
+    def decide_readmission(self, admin, request_id, approved):
+        self.admin(admin)
+        request = self.readmission(request_id)
+        if not request or request["status"] != "pending" or request["telegram_id"] == admin:
+            raise Refused(t("errors.readmission_unavailable"))
+        uid = request["telegram_id"]
+        if request["kind"] == "correction":
+            if not approved:
+                raise Refused(t("errors.button_stale"))
+            person = self.correction_target(admin, request_id)
+            self.run("UPDATE participants SET admission='approved' WHERE id=?", person["id"])
+            if self.season()["state"] == "running":
+                self.admit(person["id"])
+                pair = self.active(person["id"])
+                if pair and pair["paused_at"] is not None and all(
+                    self.participant(pid)["admission"] == "approved" for pid in (pair["a"], pair["b"])
+                ):
+                    self.run("UPDATE pairs SET deadline=deadline+?,paused_at=NULL WHERE id=?",
+                             self.now - pair["paused_at"], pair["id"])
+            self.run("UPDATE readmission_requests SET status='approved' WHERE id=?", request_id)
+            self.audit(admin, "correction_approved", request_id)
+            self.enqueue("correction_approved", uid, request_id, {}, f"correction_approved:{request_id}")
+            return
+        if approved:
+            profile = json.loads(request["profile"])
+            self.store_profile(uid, profile["name"], profile["class"], profile["alias"], profile["description"])
+        status = "approved" if approved else "denied"
+        self.run("UPDATE readmission_requests SET status=? WHERE id=?", status, request_id)
+        event = self.audit(admin, f"readmission_{status}", request_id)
+        self.enqueue("readmission_result", uid, request_id, {"approved": approved}, f"readmission_result:{event}")
+
+    def correction_target(self, admin, request_id):
+        self.admin(admin)
+        request = self.readmission(request_id)
+        if not request or request["kind"] != "correction" or request["status"] != "pending" or request["telegram_id"] == admin:
+            raise Refused(t("errors.readmission_unavailable"))
+        person = self.person(request["telegram_id"])
+        if not person or person["admission"] != "pending" or person["status"] in {"exited", "dq"}:
+            raise Refused(t("errors.readmission_unavailable"))
+        return person
 
     def update_profile_field(self, telegram_id, field, value):
         person = self.check_form(telegram_id)
@@ -249,11 +338,17 @@ class Game:
             value = self.class_label(value)
         elif field != "name" or value:
             validate_form_field(field, value)
+        needs_review = person["admission"] == "changes"
+        if needs_review and value == person[field]:
+            raise Refused(t("correction.must_change"))
         values = (value, normalize(value)) if field in {"alias", "description"} else (value,)
-        self.write_profile(f"""UPDATE participants SET {columns[field]},admission='approved',
+        self.write_profile(f"""UPDATE participants SET {columns[field]},admission=?,
                                approved_at=COALESCE(approved_at,?) WHERE id=?""",
-                           *values, self.now, person["id"])
-        if self.season()["state"] == "running":
+                           *values, "pending" if needs_review else "approved", self.now, person["id"])
+        if needs_review:
+            profile = {key: value if key == field else person[key] for key in columns}
+            self.enqueue_review(telegram_id, profile, "correction")
+        elif self.season()["state"] == "running":
             self.admit(person["id"])
 
     def write_profile(self, sql, *params):
@@ -285,12 +380,20 @@ class Game:
             raise Refused(t("errors.profile_unavailable"))
         if revision != form_revision(person):
             raise Refused(t("errors.profile_changed"))
+        self.cancel_correction(person["telegram_id"])
         self.run("UPDATE participants SET admission='changes' WHERE id=?", person_id)
+        self.run("""UPDATE pairs SET paused_at=? WHERE id=(SELECT pair FROM active_slots WHERE participant=?)
+                    AND paused_at IS NULL AND deadline>?""", self.now, person_id, self.now)
         if person["status"] in {"queued", "completed"}:
             self.set_status(person_id, "inactive")
         self.enqueue("changes", person["telegram_id"], person_id, {"reason": reason},
                      f"changes:{event}", admin)
         self.audit(admin, "changes", person_id, reason)
+
+    def cancel_correction(self, telegram_id):
+        self.run("""UPDATE readmission_requests SET status='denied'
+                    WHERE season=? AND telegram_id=? AND status='pending' AND kind='correction'""",
+                 self.id, telegram_id)
 
     def eligible(self, person):
         return bool(person and person["admission"] == "approved" and person["status"] == "queued"
@@ -422,14 +525,16 @@ class Game:
             kind = "expired" if outcome == "expired" else "pair_closed"
             self.enqueue(kind, person["telegram_id"], pair_id, info, f"{kind}:{pair_id}:{pid}")
 
-    def own_active(self, telegram_id, pair_id):
+    def own_active(self, telegram_id, pair_id, *, allow_paused=False):
         person = self.person(telegram_id)
         pair = self.pair(pair_id)
         if not person or not pair or person["id"] not in (pair["a"], pair["b"]):
             raise Refused(t("errors.task_unavailable"))
         if pair["closed"] is not None:
             raise Refused(t("task.closed_with_reason", outcome=OUTCOMES[pair['outcome']]))
-        if self.now >= pair["deadline"]:
+        if pair["paused_at"] is not None and not allow_paused:
+            raise Refused(t("task.paused"))
+        if pair["paused_at"] is None and self.now >= pair["deadline"]:
             raise Refused(t("errors.task_deadline"))
         return person, pair
 
@@ -475,6 +580,8 @@ class Game:
             raise Refused(t("errors.task_changed"))
         if action == "absence":
             self.run("UPDATE participants SET absent_until=? WHERE id=?", self.next_day(self.now), pid)
+        else:
+            self.cancel_correction(telegram_id)
         self.set_status(pid, "absent" if action == "absence" else "exited")
         if pair:
             self.close(pair, action, pid)
@@ -507,6 +614,7 @@ class Game:
         if (pair["id"] if pair else None) != expected_pair:
             raise Refused(t("errors.admin_pair_changed"))
         self.set_status(pid, "dq")
+        self.cancel_correction(person["telegram_id"])
         if pair:
             self.close(pair, "dq", pid)
         if self.season()["state"] == "running":
@@ -515,7 +623,8 @@ class Game:
                                          AND status IN ('queued','inactive','absent')""", self.id):
                 if self.has_completed(candidate["id"]):
                     self.set_status(candidate["id"], "completed")
-        self.audit(admin, "disqualify", pid, reason)
+        event = self.audit(admin, "disqualify", pid, reason)
+        self.enqueue("removed", person["telegram_id"], pid, {}, f"removed:{event}")
 
     def start_game(self, admin, *, pair_now=True, previous_season=None):
         self.admin(admin)
@@ -595,7 +704,8 @@ class Game:
                  new_id, self.c.zone.key, self.c.version, self.c.id, previous["sequence"] + 1)
         self.run("""INSERT INTO participants(season,telegram_id,name,class,alias,alias_key,description,
                                              description_key,admission,approved_at)
-                    SELECT ?,telegram_id,name,class,alias,alias_key,description,description_key,admission,approved_at
+                    SELECT ?,telegram_id,name,class,alias,alias_key,description,description_key,
+                           CASE WHEN admission='pending' THEN 'changes' ELSE admission END,approved_at
                     FROM participants WHERE season=? AND status NOT IN ('exited','dq')""", new_id, old_id)
         self.audit(admin, "archive_season", previous["sequence"], archive.name)
         self.id = new_id
@@ -615,7 +725,7 @@ class Game:
     def advance(self):
         if self.season()["state"] != "running":
             return False
-        due = self.all("""SELECT * FROM pairs WHERE season=? AND closed IS NULL AND deadline<=?
+        due = self.all("""SELECT * FROM pairs WHERE season=? AND closed IS NULL AND paused_at IS NULL AND deadline<=?
                           ORDER BY deadline,id""", self.id, self.now)
         for pair in due:
             self.close(pair, "expired", happened=pair["deadline"])

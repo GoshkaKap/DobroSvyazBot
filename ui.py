@@ -108,6 +108,8 @@ class Interface:
                  class_name=form["class"], real_name=form["name"] or t("profile.name_missing"))
 
     def profile(self, note=""):
+        if self.g.needs_readmission(self.uid):
+            return self.readmission_profile()
         person = self.g.person(self.uid)
         rows = []
         try:
@@ -128,7 +130,10 @@ class Interface:
         return View(note + text, tuple(rows))
 
     def start(self):
-        if self.g.person(self.uid):
+        returning = self.g.needs_readmission(self.uid)
+        if returning and self.g.readmission_status(self.uid) in {"pending", "denied"}:
+            return self.readmission_profile()
+        if self.g.person(self.uid) and not returning:
             self.clear()
             return self.main()._replace(text=QUICK_RULES)
         step, data, nonce = self.get_dialog()
@@ -141,10 +146,14 @@ class Interface:
         return form._replace(text=t("rules.welcome", rules=QUICK_RULES, next_step=form.text))
 
     def form_start(self):
-        self.g.check_form(self.uid)
+        self.g.check_form(self.uid, allow_readmission=True)
         return self.form_prompt("alias", self.dialog("form_alias", {}))
 
     def edit_menu(self):
+        if self.g.needs_readmission(self.uid):
+            if self.g.readmission_status(self.uid) in {"pending", "denied"}:
+                return self.readmission_profile()
+            return self.start()
         if not self.g.check_form(self.uid):
             return self.form_start()
         nonce = self.dialog("edit_choose", {})
@@ -161,6 +170,8 @@ class Interface:
     def save_edit(self, field, value):
         self.g.update_profile_field(self.uid, field, value)
         self.clear()
+        if self.g.person(self.uid)["admission"] == "pending":
+            return self.profile(t("correction.pending") + "\n\n")
         return self.profile(t("profile.field_saved"))
 
     def form_admin_button(self, view):
@@ -181,7 +192,7 @@ class Interface:
         return self.form_admin_button(self.confirm("save", data, text, t("buttons.send_profile")))
 
     def input_form(self, field, text, data):
-        self.g.check_form(self.uid)
+        self.g.check_form(self.uid, allow_readmission=True)
         if field == "class":
             text = self.g.class_label(text)
         elif field != "name" or text:
@@ -199,12 +210,14 @@ class Interface:
     def task(self, pair_id=None, choosing=False):
         person = self.linked()
         if pair_id is not None:
-            person, pair = self.g.own_active(self.uid, pair_id)
+            person, pair = self.g.own_active(self.uid, pair_id, allow_paused=True)
         else:
             pair = self.g.active(person["id"])
         stat = self.g.stats(person["id"])
         navigation = (button(t("buttons.task_history"), "task_history:0"),
                       ((t("buttons.refresh"), "task"), (t("buttons.menu"), "home")))
+        if pair and pair["paused_at"] is not None:
+            return View(t("task.paused"), (button(t("buttons.profile"), "profile"),) + navigation)
         if not pair:
             previous = self.g.one("""SELECT p.outcome,l.delta FROM ledger l JOIN pairs p ON p.id=l.pair
                                      WHERE l.participant=? ORDER BY l.happened DESC,p.id DESC LIMIT 1""", person["id"])
@@ -309,7 +322,8 @@ class Interface:
         season = self.g.season()
         state, sequence = season["state"], season["sequence"]
         rows = [button(t("buttons.people"), "people:0"), button(t("buttons.pairs"), "pairs:0"),
-                button(t("buttons.create_pair"), "pair_first:0"), button(t("buttons.deliveries"), "delivery:0")]
+                button(t("buttons.create_pair"), "pair_first:0"), button(t("buttons.deliveries"), "delivery:0"),
+                button(t("buttons.readmission"), "readmission_list:0")]
         if state == "preparation":
             status = t("admin.season_preparation")
             rows.insert(0, button(t("buttons.start_game"), f"start_game:{sequence}"))
@@ -321,6 +335,41 @@ class Interface:
             rows.insert(0, button(t("buttons.new_season"), f"new_season:{sequence}"))
         rows.append(button(t("buttons.menu"), "home"))
         return View(t("admin.season_panel", title=t("buttons.admin"), status=status), tuple(rows))
+
+    def readmission_profile(self):
+        status = self.g.readmission_status(self.uid)
+        if status in {"pending", "denied"}:
+            text = t("readmission.pending") if status == "pending" else t("readmission.denied")
+            return self.form_admin_button(View(text, (button(t("buttons.menu"), "home"),)))
+        return self.form_admin_button(View(t("readmission.removed"),
+                                           (button(t("buttons.send_profile"), "form"), button(t("buttons.menu"), "home"))))
+
+    def readmission_list(self, page):
+        requests = self.g.all("SELECT * FROM readmission_requests WHERE season=? AND status='pending' ORDER BY id", self.g.id)
+        page = min(page, max(0, (len(requests) - 1) // 10))
+        rows = [button(clipped(json.loads(row["profile"])["alias"], 64), f"readmission_review:{row['id']}")
+                for row in requests[page * 10:(page + 1) * 10]]
+        rows.extend(pages(len(requests), page, 10, "readmission_list"))
+        rows.append(button(t("buttons.admin"), "admin"))
+        return View(t("readmission.list", count=len(requests)), tuple(rows))
+
+    def readmission_review(self, request_id):
+        self.g.admin(self.uid)
+        request = self.g.readmission(request_id)
+        if not request or request["status"] != "pending":
+            raise Refused(t("errors.readmission_unavailable"))
+        profile = self.form_summary(json.loads(request["profile"]))
+        rows = [button(t("buttons.readmission"), "readmission_list:0")]
+        if request["telegram_id"] != self.uid:
+            rows.insert(0, button(t("buttons.allow_readmission"), f"readmission_decide:{request_id}:1"))
+            if request["kind"] == "correction":
+                rows[1:1] = [button(t("buttons.correction_disqualify"), f"readmission_decide:{request_id}:dq"),
+                             button(t("buttons.request_changes"), f"readmission_decide:{request_id}:changes")]
+            else:
+                rows.insert(1, button(t("buttons.deny_readmission"), f"readmission_decide:{request_id}:0"))
+        text = (t("correction.review", profile=profile, id=request["telegram_id"]) if request["kind"] == "correction"
+                else t("readmission.review", profile=profile, id=request["telegram_id"]))
+        return View(text, tuple(rows))
 
     def people(self, page, mode="people"):
         step, data, _ = self.get_dialog()
@@ -430,6 +479,8 @@ class Interface:
         lines = [t("admin.pair_card",
                    pair=pair['id'], created=self.g.date(pair['created']),
                    deadline=self.g.date(pair['deadline']),)]
+        if pair["closed"] is None and pair["paused_at"] is not None:
+            lines.append(t("admin.pair_paused"))
         for pid in (pair["a"], pair["b"]):
             participant = self.g.participant(pid)
             info = self.g.assignment(pair["id"], pid)
@@ -465,7 +516,9 @@ class Interface:
                   "undeliverable": t("delivery.undeliverable"), "obsolete": t("delivery.obsolete")}
         kinds = {"new": t("delivery.new_task"), "expired": t("delivery.expiry"), "final": t("delivery.final"),
                  "dm": t("buttons.direct_message"), "changes": t("buttons.request_changes"),
-                 "pair_closed": t("delivery.pair_closed"),
+                 "pair_closed": t("delivery.pair_closed"), "removed": t("delivery.removed"),
+                 "correction_approved": t("delivery.readmission_result"),
+                 "readmission": t("buttons.readmission"), "readmission_result": t("delivery.readmission_result"),
                  "started": t("buttons.start_game")}
         lines = [t("delivery.count", count=count)]
         for row in rows:
@@ -538,9 +591,11 @@ class Interface:
         action = data["action"]
         if action in {"manual", "dq", "dm", "changes"}:
             self.g.admin(self.uid)
+        if "correction_request" in data:
+            self.g.correction_target(self.uid, data["correction_request"])
         if action == "save":
-            self.g.save_form(self.uid, data)
-            view = self.profile(t("profile.saved"))
+            saved = self.g.save_form(self.uid, data)
+            view = self.profile(t("profile.saved")) if saved else self.readmission_profile()
         elif action in {"absence", "exit"}:
             self.g.participation(self.uid, action, data["pair"])
             view = self.participation()
@@ -578,6 +633,7 @@ class Interface:
                   "absence": 0, "return_from_absence": 0, "exit": 0, "rank": 1, "task_history": 1,
                   "choose": 1, "ans": 2, "skip": 1, "skip_ok": 2,
                   "no_name": 1, "edit_field": 2, "clear_name": 1, "ok": 1, "admin": 0,
+                  "readmission_list": 1, "readmission_review": 1, "readmission_decide": 2,
                   "people": 1, "pairs": 1, "delivery": 1, "person": 1,
                   "start_game": 1, "finish_season": 1, "new_season": 1, "season_rank": 2, "admin_account": 1,
                   "pdetail": 1, "hist": 2, "search": 0, "all_people": 0, "changes": 1, "pair_first": 1,
@@ -659,6 +715,25 @@ class Interface:
         return int(value)
 
     def admin_callback(self, command, args):
+        if command in {"readmission_list", "readmission_review", "readmission_decide"}:
+            value = self.number(args[0])
+            if command == "readmission_list":
+                return self.readmission_list(value)
+            if command == "readmission_review":
+                return self.readmission_review(value)
+            if args[1] in {"dq", "changes"}:
+                person = self.g.correction_target(self.uid, value)
+                data = {"pid": person["id"], "correction_request": value}
+                if args[1] == "dq":
+                    pair = self.g.active(person["id"])
+                    self.dialog("dq_reason", {**data, "pair": pair["id"] if pair else None})
+                    return View(t("admin.disqualification_reason_prompt"), (button(t("buttons.cancel"), "admin"),))
+                self.dialog("changes_reason", {**data, "revision": form_revision(person)})
+                return View(t("admin.changes_prompt"), (button(t("buttons.cancel"), "admin"),))
+            if args[1] not in {"0", "1"}:
+                raise Refused(t("errors.button_stale"))
+            self.g.decide_readmission(self.uid, value, args[1] == "1")
+            return self.readmission_list(0)
         if command in {"start_game", "finish_season", "new_season"}:
             if self.number(args[0]) != self.g.season()["sequence"]:
                 raise Refused(t("errors.button_stale"))

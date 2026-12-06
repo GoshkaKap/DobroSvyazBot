@@ -16,7 +16,7 @@ from telebot.apihelper import ApiTelegramException
 from app import Application, copy_database
 from config import Config
 from copy_text import t
-from game import Game, PAIR_SECONDS, Refused, SKIP_SECONDS, migrate, transaction
+from game import Game, PAIR_SECONDS, Refused, SKIP_SECONDS, form_revision, migrate, transaction
 from ui import Interface
 
 START = 1_800_000_000
@@ -569,7 +569,7 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(buttons[f"admin_account:{ADMIN + 1}"], t("admin.unregistered_admin", id=ADMIN + 1))
             self.assertIsNone(game.person(ADMIN + 1))
 
-    def test_moderation_returns_active_profile_and_resubmission_is_automatic(self):
+    def test_correction_pauses_pair_until_admin_approval(self):
         with transaction(self.db) as db:
             game = Game(db, self.c)
             a, b = self.roster(game, 2)
@@ -589,19 +589,64 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(game.participant(a)["admission"], "changes")
             notice = game.one("SELECT payload FROM outbox WHERE kind='changes' AND recipient=1")
             self.assertEqual(json.loads(notice[0])["reason"], "Добавь ещё одну примету")
-            self.assertEqual(game.answer(1, pair, game.assignment(pair, a)["correct"]), "waiting")
+            correct = game.assignment(pair, a)["correct"]
+            original_deadline = game.pair(pair)["deadline"]
+            with self.assertRaises(Refused):
+                game.answer(1, pair, correct)
+            with self.assertRaises(Refused):
+                game.skip(2, pair)
             old_description = game.assignment(pair, b)["description"]
             options = player.on_callback("form")
             callback = next(action for row in options.rows for _, action in row if action.endswith(":description"))
             player.on_callback(callback)
+            with self.assertRaises(Refused):
+                player.on_text(game.participant(a)["description"])
             player.on_text("Ношу чёрную шапку и зелёный шарф")
+            self.assertEqual(game.participant(a)["admission"], "pending")
+            request_id = game.one("SELECT id FROM readmission_requests WHERE kind='correction'")[0]
+            self.assertTrue(game.one("SELECT 1 FROM outbox WHERE kind='readmission' AND recipient=? AND object_id=?",
+                                     ADMIN, request_id))
+            game.now += PAIR_SECONDS + 1
+            game.advance()
+            self.assertIsNone(game.pair(pair)["closed"])
+            with self.assertRaises(Refused):
+                game.answer(1, pair, correct)
+            ui.on_callback(f"readmission_decide:{request_id}:1")
             self.assertEqual(game.participant(a)["admission"], "approved")
+            self.assertEqual(game.pair(pair)["deadline"], original_deadline + PAIR_SECONDS + 1)
+            self.assertEqual(game.answer(1, pair, correct), "waiting")
             self.assertEqual(game.active(a)["id"], pair)
             self.assertEqual(game.assignment(pair, b)["description"], old_description)
             game.skip(2, pair)
             self.assertTrue(game.eligible(game.participant(a)))
             game.disqualify(ADMIN, a, "Нарушение правил", None)
             self.assertNotIn(f"person:{a}", [cb for row in ui.people(0).rows for _, cb in row])
+
+    def test_admin_can_request_more_corrections_or_disqualify(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            a, b = self.roster(game, 2)
+            pair = game.assign(a, b)
+            game.user(ADMIN)
+            game.request_changes(ADMIN, a, "Допиши примету", form_revision(game.participant(a)), 201)
+            game.update_profile_field(1, "name", "Новое имя")
+            first = game.one("SELECT id FROM readmission_requests WHERE status='pending'")[0]
+            ui = Interface(game, ADMIN, 202)
+            ui.on_callback(f"readmission_decide:{first}:changes")
+            preview = ui.on_text("Нужно другое описание")
+            ui.on_callback(preview.rows[0][0][1])
+            self.assertEqual(game.participant(a)["admission"], "changes")
+            self.assertEqual(game.readmission(first)["status"], "denied")
+            self.assertIsNone(game.pair(pair)["closed"])
+            game.update_profile_field(1, "description", "Другое подробное описание примет")
+            second = game.one("SELECT id FROM readmission_requests WHERE status='pending'")[0]
+            with self.assertRaises(Refused):
+                ui.on_callback(f"readmission_decide:{first}:1")
+            ui.on_callback(f"readmission_decide:{second}:dq")
+            preview = ui.on_text("Тестовая дисквалификация")
+            ui.on_callback(preview.rows[0][0][1])
+            self.assertEqual(game.participant(a)["status"], "dq")
+            self.assertEqual(game.pair(pair)["outcome"], "dq")
 
     def test_player_can_return_early_after_marking_absent(self):
         with transaction(self.db) as db:
@@ -622,6 +667,71 @@ class Acceptance(unittest.TestCase):
             self.assertFalse(game.compatible(a, b))
             with self.assertRaises(Refused):
                 player.on_callback("return_from_absence")
+
+    def test_removed_players_need_admin_decision_to_return(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            a, b = self.roster(game, 2)
+            game.user(ADMIN)
+            pair = game.assign(a, b)
+            game.skip(2, pair)
+            game.disqualify(ADMIN, a, "Тест", None)
+            game.disqualify(ADMIN, b, "Тест", None)
+            self.assertEqual([row["recipient"] for row in game.all("SELECT recipient FROM outbox WHERE kind='removed'")],
+                             [1, 2])
+            self.assertIn(t("profile.ask_alias"), Interface(game, 1, 1).on_text("/start").text)
+            for uid in (1, 2):
+                pending = game.save_form(uid, {"alias": f"Снова {uid}", "class": "9А",
+                                               "description": f"Новое описание игрока номер {uid}"})
+                self.assertFalse(pending)
+                self.assertEqual(game.person(uid)["status"], "dq")
+                self.assertFalse(game.eligible(game.person(uid)))
+                self.assertEqual(Interface(game, uid, 2).on_text("/start").text, t("readmission.pending"))
+            requests = game.all("SELECT id FROM readmission_requests ORDER BY id")
+            allow, deny = [row["id"] for row in requests]
+            notices = game.all("SELECT recipient,object_id FROM outbox WHERE kind='readmission' ORDER BY id")
+            self.assertEqual([tuple(row) for row in notices], [(ADMIN, allow), (ADMIN, deny)])
+            game.run("UPDATE outbox SET status='sent' WHERE kind NOT IN ('readmission','removed')")
+            now = game.now
+
+        removal, view = self.app.next_delivery(now)
+        self.assertEqual(removal["kind"], "removed")
+        self.assertEqual(view.text, t("readmission.removed"))
+        with transaction(self.db) as db:
+            game = Game(db, self.c, now)
+            game.run("UPDATE outbox SET status='sent' WHERE kind='removed'")
+        notice, view = self.app.next_delivery(now)
+        self.assertEqual(notice["recipient"], ADMIN)
+        self.assertIn(((t("buttons.allow_readmission"), f"readmission_decide:{allow}:1"),), view.rows)
+        self.assertIn("Снова 1", view.text)
+        _, refused = self.app.process(self.callback(1, 104, f"readmission_decide:{allow}:1"), now)
+        self.assertEqual(refused, t("errors.admin_required"))
+        self.app.process(self.callback(ADMIN, 105, f"readmission_decide:{allow}:1"), now)
+        self.app.process(self.callback(ADMIN, 106, f"readmission_decide:{deny}:0"), now)
+        _, stale = self.app.process(self.callback(ADMIN, 107, f"readmission_decide:{deny}:1"), now)
+        self.assertEqual(stale, t("errors.readmission_unavailable"))
+        with transaction(self.db) as db:
+            game = Game(db, self.c, now)
+            self.assertEqual(game.person(1)["id"], a)
+            self.assertTrue(game.eligible(game.person(1)))
+            self.assertEqual(game.stats(a)["balance"], 5)
+            self.assertEqual(game.person(2)["status"], "dq")
+            self.assertEqual(Interface(game, 2, 108).on_text("/start").text, t("readmission.denied"))
+            self.assertEqual([json.loads(r["payload"])["approved"] for r in game.all(
+                "SELECT payload FROM outbox WHERE kind='readmission_result' ORDER BY id")], [True, False])
+
+    def test_previous_season_removal_also_requires_readmission(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            (person,) = self.roster(game, 1)
+            game.disqualify(ADMIN, person, "Тест", None)
+            game.finish(ADMIN)
+            game.new_season(ADMIN)
+            self.assertTrue(game.needs_readmission(1))
+            self.assertIsNone(game.person(1))
+            self.assertFalse(game.save_form(1, {"alias": "Новая анкета", "class": "9А",
+                                                "description": "Уникальное описание новой анкеты"}))
+            self.assertIsNone(game.person(1))
 
     def test_start_notification_and_timed_batches(self):
         config = replace(self.c, match_interval_minutes=30)
