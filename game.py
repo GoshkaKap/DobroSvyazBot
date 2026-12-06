@@ -102,6 +102,8 @@ class Game:
         self.run("INSERT OR IGNORE INTO seasons(id,zone,version,series) VALUES(?,?,?,?)",
                  self.id, self.c.zone.key, self.c.version, self.c.id)
         self.update_season_settings()
+        for admin in self.c.admins:
+            self.sync_review_notices(admin)
 
     def update_season_settings(self):
         if self.season()["zone"] != self.c.zone.key:
@@ -275,11 +277,20 @@ class Game:
         self.enqueue_review(telegram_id, profile, "readmission")
 
     def enqueue_review(self, telegram_id, profile, kind):
-        request = self.run("INSERT INTO readmission_requests(season,telegram_id,profile,kind) VALUES(?,?,?,?)",
-                           self.id, telegram_id, json.dumps(profile, ensure_ascii=False), kind).lastrowid
-        for admin in sorted(self.c.admins - {telegram_id}):
-            if self.one("SELECT 1 FROM users WHERE telegram_id=? AND deliverable=1", admin):
-                self.enqueue("readmission", admin, request, {}, f"readmission:{request}:{admin}")
+        self.run("INSERT INTO readmission_requests(season,telegram_id,profile,kind) VALUES(?,?,?,?)",
+                 self.id, telegram_id, json.dumps(profile, ensure_ascii=False), kind)
+        for admin in sorted(self.c.admins):
+            self.sync_review_notices(admin)
+
+    def sync_review_notices(self, admin):
+        if admin not in self.c.admins:
+            return
+        self.run("""INSERT OR IGNORE INTO outbox(season,kind,recipient,object_id,event_key,payload,next_attempt)
+                    SELECT r.season,'readmission',u.telegram_id,r.id,
+                           'readmission:' || r.id || ':' || u.telegram_id,'{}',?
+                    FROM readmission_requests r JOIN users u ON u.telegram_id=?
+                    WHERE r.season=? AND r.status='pending' AND u.deliverable=1""",
+                 self.now, admin, self.id)
 
     def readmission(self, request_id):
         return self.one("SELECT * FROM readmission_requests WHERE season=? AND id=?", self.id, request_id)
@@ -287,7 +298,7 @@ class Game:
     def decide_readmission(self, admin, request_id, approved):
         self.admin(admin)
         request = self.readmission(request_id)
-        if not request or request["status"] != "pending" or request["telegram_id"] == admin:
+        if not request or request["status"] != "pending":
             raise Refused(t("errors.readmission_unavailable"))
         uid = request["telegram_id"]
         if request["kind"] == "correction":
@@ -318,7 +329,7 @@ class Game:
     def correction_target(self, admin, request_id):
         self.admin(admin)
         request = self.readmission(request_id)
-        if not request or request["kind"] != "correction" or request["status"] != "pending" or request["telegram_id"] == admin:
+        if not request or request["kind"] != "correction" or request["status"] != "pending":
             raise Refused(t("errors.readmission_unavailable"))
         person = self.person(request["telegram_id"])
         if not person or person["admission"] != "pending" or person["status"] in {"exited", "dq"}:

@@ -359,17 +359,19 @@ class Interface:
         if not request or request["status"] != "pending":
             raise Refused(t("errors.readmission_unavailable"))
         profile = self.form_summary(json.loads(request["profile"]))
-        rows = [button(t("buttons.readmission"), "readmission_list:0")]
-        if request["telegram_id"] != self.uid:
-            rows.insert(0, button(t("buttons.allow_readmission"), f"readmission_decide:{request_id}:1"))
-            if request["kind"] == "correction":
-                rows[1:1] = [button(t("buttons.correction_disqualify"), f"readmission_decide:{request_id}:dq"),
-                             button(t("buttons.request_changes"), f"readmission_decide:{request_id}:changes")]
-            else:
-                rows.insert(1, button(t("buttons.deny_readmission"), f"readmission_decide:{request_id}:0"))
+        rows = self.review_actions(request) + [button(t("buttons.readmission"), "readmission_list:0")]
         text = (t("correction.review", profile=profile, id=request["telegram_id"]) if request["kind"] == "correction"
                 else t("readmission.review", profile=profile, id=request["telegram_id"]))
         return View(text, tuple(rows))
+
+    def review_actions(self, request):
+        prefix = f"readmission_decide:{request['id']}"
+        if request["kind"] == "correction":
+            return [button(t("buttons.allow_readmission"), f"{prefix}:1"),
+                    button(t("buttons.correction_disqualify"), f"{prefix}:dq"),
+                    button(t("buttons.request_changes"), f"{prefix}:changes")]
+        return [button(t("buttons.allow_readmission"), f"{prefix}:1"),
+                button(t("buttons.deny_readmission"), f"{prefix}:0")]
 
     def people(self, page, mode="people"):
         step, data, _ = self.get_dialog()
@@ -380,16 +382,22 @@ class Interface:
         people = self.g.all("""SELECT p.*,u.deliverable FROM participants p JOIN users u USING(telegram_id)
                                WHERE p.season=? ORDER BY p.name,p.id""", self.g.id)
         if mode == "people":
-            admins_without_profile = self.g.c.admins - {p["telegram_id"] for p in people}
+            returning = {row["telegram_id"]: row for row in self.g.all(
+                """SELECT * FROM readmission_requests WHERE season=? AND kind='readmission'
+                   AND status='pending' ORDER BY id""", self.g.id)}
+            existing = {p["telegram_id"] for p in people}
+            admins_without_profile = self.g.c.admins - existing - set(returning)
             entries = []
             for person in people:
                 is_admin = person["telegram_id"] in self.g.c.admins
-                if person["status"] == "dq" and not is_admin:
+                if person["status"] == "dq" and not is_admin and person["telegram_id"] not in returning:
                     continue
                 label = " · ".join(filter(None, (person["name"], person["class"], person["alias"])))
                 if is_admin:
                     label = t("admin.admin_badge", name=label)
                 entries.append((label, f"person:{person['id']}"))
+            entries += [(json.loads(row["profile"])["alias"], f"readmission_review:{row['id']}")
+                        for uid, row in returning.items() if uid not in existing]
             entries += [(t("admin.unregistered_admin", id=uid), f"admin_account:{uid}")
                         for uid in sorted(admins_without_profile)]
             if query:
@@ -435,7 +443,13 @@ class Interface:
         rows = [button(t("buttons.history"), f"hist:{pid}:0"), button(t("buttons.direct_message"), f"dm:{pid}")]
         if pair:
             rows.append(button(t("admin.active_pair_button", pair=pair['id']), f"pdetail:{pair['id']}"))
-        if person["status"] not in {"dq", "exited"}:
+        request = self.g.one("""SELECT * FROM readmission_requests WHERE season=? AND telegram_id=?
+                                AND status='pending'""", self.g.id, person["telegram_id"])
+        if request and request["kind"] == "readmission":
+            rows.append(button(t("buttons.readmission_application"), f"readmission_review:{request['id']}"))
+        elif request:
+            rows.extend(self.review_actions(request))
+        elif person["status"] not in {"dq", "exited"}:
             rows.append(button(t("buttons.request_changes"), f"changes:{pid}"))
             rows.append(button(t("buttons.disqualify"), f"dq:{pid}"))
         rows.append(button(t("buttons.people"), "people:0"))

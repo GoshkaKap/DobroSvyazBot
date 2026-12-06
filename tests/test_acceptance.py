@@ -622,6 +622,33 @@ class Acceptance(unittest.TestCase):
             game.disqualify(ADMIN, a, "Нарушение правил", None)
             self.assertNotIn(f"person:{a}", [cb for row in ui.people(0).rows for _, cb in row])
 
+    def test_admin_can_review_own_correction_and_recover_missing_notice(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            pid = self.register(game, ADMIN)
+            game.request_changes(ADMIN, pid, "Измени имя", form_revision(game.participant(pid)), 400)
+            game.update_profile_field(ADMIN, "name", "Исправленное имя")
+            request_id = game.one("SELECT id FROM readmission_requests WHERE kind='correction'")[0]
+            key = f"readmission:{request_id}:{ADMIN}"
+            self.assertTrue(game.one("SELECT 1 FROM outbox WHERE event_key=?", key))
+            game.run("DELETE FROM outbox WHERE event_key=?", key)
+            game.initialize()
+            game.sync_review_notices(ADMIN)
+            game.run("UPDATE outbox SET status='sent' WHERE event_key<>?", key)
+            self.assertEqual(game.one("SELECT COUNT(*) FROM outbox WHERE event_key=?", key)[0], 1)
+
+        row, notice = self.app.next_delivery(START)
+        approve = (t("buttons.allow_readmission"), f"readmission_decide:{request_id}:1")
+        self.assertEqual(row["recipient"], ADMIN)
+        self.assertIn((approve,), notice.rows)
+        _, card = self.app.process(self.callback(ADMIN, 401, f"person:{pid}"), START)
+        self.assertIn((approve,), card.rows)
+        self.assertIn(((t("buttons.correction_disqualify"), f"readmission_decide:{request_id}:dq"),), card.rows)
+        self.assertIn(((t("buttons.request_changes"), f"readmission_decide:{request_id}:changes"),), card.rows)
+        self.app.process(self.callback(ADMIN, 402, approve[1]), START)
+        with transaction(self.db) as db:
+            self.assertEqual(Game(db, self.c).participant(pid)["admission"], "approved")
+
     def test_admin_can_request_more_corrections_or_disqualify(self):
         with transaction(self.db) as db:
             game = Game(db, self.c)
@@ -719,6 +746,35 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(Interface(game, 2, 108).on_text("/start").text, t("readmission.denied"))
             self.assertEqual([json.loads(r["payload"])["approved"] for r in game.all(
                 "SELECT payload FROM outbox WHERE kind='readmission_result' ORDER BY id")], [True, False])
+
+    def test_admin_can_get_and_decide_own_readmission_notice(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            pid = self.register(game, ADMIN)
+            game.disqualify(ADMIN, pid, "Тест", None)
+            self.assertFalse(game.save_form(ADMIN, {"alias": "Новый профиль", "class": "9А",
+                                                    "description": "Уникальное описание возвращения"}))
+            request_id = game.one("SELECT id FROM readmission_requests WHERE kind='readmission'")[0]
+            key = f"readmission:{request_id}:{ADMIN}"
+            self.assertTrue(game.one("SELECT 1 FROM outbox WHERE event_key=?", key))
+            game.run("DELETE FROM outbox WHERE event_key=?", key)
+            game.initialize()
+            game.sync_review_notices(ADMIN)
+            self.assertEqual(game.one("SELECT COUNT(*) FROM outbox WHERE event_key=?", key)[0], 1)
+            game.run("UPDATE outbox SET status='sent' WHERE event_key<>?", key)
+            admin = Interface(game, ADMIN, 1)
+            link = f"readmission_review:{request_id}"
+            self.assertIn(((t("buttons.readmission_application"), link),), admin.participant(pid).rows)
+            self.assertIn(((t("buttons.deny_readmission"), f"readmission_decide:{request_id}:0"),),
+                          admin.on_callback(link).rows)
+
+        row, view = self.app.next_delivery(START)
+        approve = (t("buttons.allow_readmission"), f"readmission_decide:{request_id}:1")
+        self.assertEqual(row["recipient"], ADMIN)
+        self.assertIn((approve,), view.rows)
+        self.app.process(self.callback(ADMIN, 501, approve[1]), START)
+        with transaction(self.db) as db:
+            self.assertEqual(Game(db, self.c).readmission(request_id)["status"], "approved")
 
     def test_previous_season_removal_also_requires_readmission(self):
         with transaction(self.db) as db:

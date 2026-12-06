@@ -68,11 +68,14 @@ class Application:
                 status = membership.new_chat_member.status
                 if status in {"kicked", "member"}:
                     g.run("UPDATE users SET deliverable=? WHERE telegram_id=?", status == "member", uid)
+                if status == "member":
+                    g.sync_review_notices(uid)
                 return uid, None
 
             reachable = g.one("SELECT deliverable FROM users WHERE telegram_id=?", uid)[0]
             if not reachable:
                 g.user(uid, reachable=True)
+            g.sync_review_notices(uid)
             ui = Interface(g, uid, update.update_id)
             try:
                 ui.rate("interaction", 10, 25)
