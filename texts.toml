@@ -135,6 +135,9 @@ confirm_absence = "Текущая пара закроется без измен�
 status = "Участие: {status}."
 
 [notifications]
+pair_closed = """Пара по заданию № {pair} закрыта.
+Результат: {outcome}.
+Изменение баланса: {delta:+d}. Баланс: {balance}."""
 game_started = "Игра началась! Бот уже подбирает пары. Если у тебя ещё нет анкеты, заполни её в профиле."
 request_changes = "Администратор попросил исправить анкету.\n\nЧто изменить: {reason}\n\nПосле сохранения анкеты бот снова будет подбирать тебе пары."
 winners = "\nПобедители"
@@ -230,6 +233,8 @@ manual_pair_preview = "Создать пару для {first} и {second}?"
 message_prompt = "Введите сообщение для {alias}."
 
 [delivery]
+pair_closed = "Закрытие пары"
+network_timeout = "Telegram не ответил вовремя"
 row = "№ {id} · {kind} · {recipient} · {status}{error}"
 error_suffix = " · {error}"
 available = "доступна"

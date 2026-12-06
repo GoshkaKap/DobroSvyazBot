@@ -165,7 +165,7 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(g.pair(pair)["outcome"], "success")
             self.assertEqual([g.stats(pid)["balance"] for pid in (a, b)], [10, 10])
             self.assertEqual([g.participant(pid)["status"] for pid in (a, b)], ["completed", "completed"])
-            self.assertEqual([row[0] for row in g.all("SELECT DISTINCT kind FROM outbox")], ["new"])
+            self.assertEqual({row[0] for row in g.all("SELECT DISTINCT kind FROM outbox")}, {"new", "pair_closed"})
 
     def test_wrong_after_partner_correct(self):
         with transaction(self.db) as db:
@@ -180,6 +180,63 @@ class Acceptance(unittest.TestCase):
             self.assertFalse(g.compatible(a, b))
             with self.assertRaises(Refused):
                 g.answer(2, pair, wrong)
+
+    def test_pair_closure_notifies_both_players_for_every_outcome(self):
+        outcomes = {
+            "success": (10, 10), "wrong": (-10, 0), "skip": (0, 5), "absence": (0, 0),
+            "exit": (0, 0), "break": (0, 0), "dq": (0, 0), "changes": (0, 0),
+            "expired": (0, 0), "end": (0, 0),
+        }
+        expected = {}
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            players = self.roster(game, len(outcomes) * 2)
+            game.user(ADMIN)
+            for index, (outcome, deltas) in enumerate(outcomes.items()):
+                a, b = players[index * 2:index * 2 + 2]
+                first, second = (game.participant(pid)["telegram_id"] for pid in (a, b))
+                pair_id = game.assign(a, b)
+                expected[pair_id] = (outcome, dict(zip((first, second), deltas)))
+                match outcome:
+                    case "success":
+                        game.answer(first, pair_id, game.assignment(pair_id, a)["correct"])
+                        game.answer(second, pair_id, game.assignment(pair_id, b)["correct"])
+                    case "wrong":
+                        info = game.assignment(pair_id, a)
+                        wrong = next(token for token, _ in json.loads(info["options"]) if token != info["correct"])
+                        game.answer(first, pair_id, wrong)
+                    case "skip":
+                        game.skip(first, pair_id)
+                    case "absence" | "exit":
+                        game.participation(first, outcome, pair_id)
+                    case "break":
+                        game.break_pair(ADMIN, pair_id, "Тест", False)
+                    case "dq":
+                        game.disqualify(ADMIN, a, "Тест", pair_id)
+                    case "changes":
+                        game.request_changes(ADMIN, a, "Тест", form_revision(game.participant(a)), 77)
+                    case "expired":
+                        game.now += PAIR_SECONDS
+                        game.advance()
+                        game.advance()
+                    case "end":
+                        game.finish(ADMIN)
+            game.run("UPDATE outbox SET status='sent' WHERE kind NOT IN ('expired','pair_closed')")
+            now = game.now
+
+        delivered = set()
+        while delivery := self.app.next_delivery(now):
+            row, view = delivery
+            pair_id, recipient = row["object_id"], row["recipient"]
+            outcome, points = expected[pair_id]
+            payload = json.loads(row["payload"])
+            self.assertEqual((payload["outcome"], payload["delta"], payload["balance"]),
+                             (outcome, points[recipient], points[recipient]))
+            self.assertIn(f"{points[recipient]:+d}", view.text)
+            self.assertNotIn((pair_id, recipient), delivered)
+            delivered.add((pair_id, recipient))
+            self.app.delivery_result(row, now=now)
+        self.assertEqual(len(delivered), len(outcomes) * 2)
 
     def test_skip_cooldown_exit_and_absence(self):
         with transaction(self.db) as db:

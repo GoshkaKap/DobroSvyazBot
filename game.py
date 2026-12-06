@@ -421,9 +421,9 @@ class Game:
                 elif outcome != "end":
                     auto_after = self.now + TICK_SECONDS if outcome == "break" else self.now
                     self.queue(pid, closing, auto_after)
-            if outcome == "expired":
-                info = {"delta": delta, "balance": self.stats(pid)["balance"], "participant": pid}
-                self.enqueue("expired", person["telegram_id"], pair_id, info, f"expired:{pair_id}:{pid}")
+            info = {"delta": delta, "balance": self.stats(pid)["balance"], "participant": pid, "outcome": outcome}
+            kind = "expired" if outcome == "expired" else "pair_closed"
+            self.enqueue(kind, person["telegram_id"], pair_id, info, f"{kind}:{pair_id}:{pid}")
 
     def own_active(self, telegram_id, pair_id):
         person = self.person(telegram_id)

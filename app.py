@@ -4,18 +4,19 @@ import fcntl
 import json
 import logging
 import os
+import shlex
 import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from requests import RequestException
+from requests import RequestException, Timeout
 from telebot import TeleBot, apihelper, types
 
 from config import Config, TICK_SECONDS
 from copy_text import t
-from game import Game, Refused, migrate, transaction
+from game import OUTCOMES, Game, Refused, migrate, transaction
 from ui import Interface, View, button, clipped
 
 LOG = logging.getLogger("dobrosvyaz")
@@ -26,6 +27,8 @@ API_ERRORS = (apihelper.ApiException, RequestException)
 
 def telegram_error(error):
     # Ошибки транспорта могут содержать URL с токеном.
+    if isinstance(error, Timeout):
+        return 0, t("delivery.network_timeout"), 0
     if not isinstance(error, apihelper.ApiTelegramException):
         code = getattr(getattr(error, "result", None), "status_code", 0)
         return code, t("delivery.http_error", code=code) if code else t("delivery.network_error"), 0
@@ -134,6 +137,9 @@ class Application:
                 case "expired":
                     status = ui.status(g.participant(data["participant"]))
                     view = View(t("notifications.expiry", pair=row['object_id'], delta=data['delta'], balance=data['balance'], status=status), (button(t("buttons.task"), "task"),))
+                case "pair_closed":
+                    view = View(t("notifications.pair_closed", pair=row["object_id"], outcome=OUTCOMES[data["outcome"]],
+                                  delta=data["delta"], balance=data["balance"]), (button(t("buttons.task"), "task"),))
                 case "final":
                     sequence = g.season()["sequence"]
                     view = View(data["parts"][row["part"]], (button(t("ranking.final"), f"season_rank:{sequence}:0"),))
@@ -260,6 +266,22 @@ def process_lock(database):
         yield
 
 
+def load_launch_env(path):
+    if not path.is_file():
+        return
+    names = {"BOT_TOKEN", "ADMIN_IDS"}
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        name, separator, value = line.strip().removeprefix("export ").partition("=")
+        name = name.strip()
+        if not separator or name not in names or name in os.environ:
+            continue
+        try:
+            value, = shlex.split(value, comments=True)
+        except ValueError:
+            raise ValueError(f"{path.name}, строка {number}: проверьте значение {name}") from None
+        os.environ[name] = value
+
+
 def main():
     parser = argparse.ArgumentParser(description="Telegram-бот новогодней игры")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -282,11 +304,15 @@ def main():
                 copy_database(args.restore.resolve(), database)
             print("База восстановлена.")
             return
+        load_launch_env(args.config.with_name(".env"))
         config = Config.load(args.config)
         if args.check_config:
             print("Настройки сезона проверены.")
             return
-        telegram = TeleBot(os.environ["BOT_TOKEN"], threaded=False, disable_web_page_preview=True)
+        token = os.getenv("BOT_TOKEN")
+        if not token:
+            raise ValueError("Укажите BOT_TOKEN в .env или окружении")
+        telegram = TeleBot(token, threaded=False, disable_web_page_preview=True)
         with process_lock(database):
             migrate(database)
             with transaction(database) as db:

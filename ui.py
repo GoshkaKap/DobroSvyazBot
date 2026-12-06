@@ -463,6 +463,7 @@ class Interface:
                   "undeliverable": t("delivery.undeliverable"), "obsolete": t("delivery.obsolete")}
         kinds = {"new": t("delivery.new_task"), "expired": t("delivery.expiry"), "final": t("delivery.final"),
                  "dm": t("buttons.direct_message"), "changes": t("buttons.request_changes"),
+                 "pair_closed": t("delivery.pair_closed"),
                  "started": t("buttons.start_game")}
         lines = [t("delivery.count", count=count)]
         for row in rows:
