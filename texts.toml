@@ -1,0 +1,324 @@
+# Здесь собраны тексты, которые бот показывает игрокам и админам.
+# Меняйте значения справа от знака =. Сам ключ слева оставляйте как есть.
+# Подстановки в фигурных скобках вставляет бот. Их можно переставлять или убирать.
+# Символы { и } в обычном тексте пишите дважды: {{ и }}.
+# После правок перезапустите бота. Банк фраз находится в конце файла.
+
+[rules]
+welcome = "{rules}\n\n{next_step}"
+quick = """Как играть
+1. Бот даст тебе подсказку о напарнике. Найди его в школе за 2 дня.
+2. При встрече обменяйтесь секретными фразами. В боте выбери фразу напарника. Попытка одна.
+3. Получи баллы и дождись следующей пары.
+
+Не получается встретиться? Можно пропустить пару. Баллы и место видны в боте."""
+details = """{quick}
+
+Пропуск доступен раз в два часа. Если тебя нет в школе, отметь отсутствие в меню. Подбор вернётся после полуночи. Выйти из сезона можно там же. Пропустив кого-то, ты начисляешь ему баллы.
+За просрочку после {meetings} успешных встреч могут снять баллы. Точная сумма видна в задании заранее.
+За попытку жульничества пара будет разорвана и у вас спишется часть баллов.
+
+Для полного прохождения нужно встретиться со всеми допущенными игроками. Если в игру примут кого-то ещё, он тоже войдёт в этот список."""
+
+[profile]
+choose_field = "Что хочешь изменить?"
+edit_alias = "Напиши новое имя для игры."
+edit_description = "Напиши новую подсказку для напарника."
+edit_class = "Напиши новый класс."
+edit_name = "Напиши новое имя для админов или нажми «Убрать имя»."
+field_saved = "Изменение сохранено.\n\n"
+ask_alias = "Как вас называть? (Здесь необязательно указывать свое настоящее имя)"
+ask_description = "Напиши пару фактов, по которым твой напарник сможет тебя найти"
+ask_class = "Напиши свой класс (Он будет доступен только боту и тебе)"
+ask_name = "Напиши свое настоящее имя"
+required = "Сначала заполните анкету в разделе «Мой профиль»."
+name_missing = "не указано"
+privacy = "Класс и ваше имя доступны вам и боту. Игровое имя и баллы видны в рейтинге. Укажите приметы для встречи, избегая своего имени."
+name_privacy = "\nЭто имя увидит только бот."
+preview = "Проверь анкету\n\n"
+confirm_hint = "Используйте кнопки под предыдущим сообщением или отмените действие командой /cancel."
+saved = "Анкета сохранена.\n\n"
+game_title = "Новогодняя игра школы № 152"
+fields = "Имя в игре: {alias}\nПодсказка: {description}\nКласс: {class_name}\nНастоящее имя: {real_name}"
+card = """{fields}
+
+Анкета: {admission}
+Участие: {participation}
+Баланс: {balance}
+Получено пар: {pairs}
+Успешных встреч: {meetings}"""
+
+[buttons]
+new_season = "Новый сезон"
+field_alias = "Имя в игре"
+field_description = "Подсказка"
+field_class = "Класс"
+field_name = "Имя для админов"
+clear_name = "Убрать имя"
+task_history = "История заданий"
+start_game = "Начать игру"
+finish_season = "Завершить игру и отправить итоги"
+back = "Назад"
+next = "Далее"
+task = "Моё задание"
+profile = "Мой профиль"
+ranking = "Таблица лидеров"
+rules = "Правила"
+participation = "Управление участием"
+admin = "Админ-панель"
+edit_profile = "Изменить профиль"
+fill_profile = "Заполнить профиль"
+menu = "Меню"
+cancel = "Отмена"
+omit_name = "Пропустить"
+send_profile = "Отправить анкету"
+confirm = "Подтвердить"
+refresh = "Обновить"
+choose_answer = "Выбрать правильный ответ"
+skip = "Скип"
+set_absence = "Отсутствую до конца дня"
+exit = "Окончательно выйти"
+people = "Участники"
+pairs = "Текущие пары"
+create_pair = "Создать пару"
+deliveries = "Доставка сообщений"
+search = "Поиск по имени, классу или псевдониму"
+clear_search = "Сбросить поиск"
+history = "История пар"
+direct_message = "Личное сообщение"
+request_changes = "Попросить исправить анкету"
+disqualify = "Удалить из игры"
+view_profile = "Анкета"
+break_pair = "Разорвать пару"
+enqueue_message = "Поставить в очередь"
+break_allow_repeat = "Разорвать с обычной политикой повторов"
+break_forbid_repeat = "Разорвать и запретить повтор"
+confirm_skip = "Подтвердить скип"
+
+[task]
+active_history = "В процессе"
+history_empty = "У тебя пока не было заданий."
+history_delta = " · Баллы: {points:+d}"
+history_row = "Задание № {pair} · {date}\n{description}\n{outcome}{delta}"
+waiting_for_pair = "Пока нет свободной пары"
+answer_received = "\nОтвет принят. Ожидаем ответ напарника."
+choose_answer = "\nВыберите слово напарника. Попытка одна."
+confirm_skip = "Скип завершит пару. Напарник получит 5 баллов."
+penalty_none = "За просрочку этого задания баллы не снимаются."
+remaining_time = "{hours} ч {minutes:02d} мин"
+previous = "\nПоследнее задание: {outcome} ({delta:+d})."
+list_card = "{status}.\nБаланс: {balance}.{previous}"
+card = """Описание напарника
+{description}
+
+Ваша фраза: {secret}
+Осталось {remaining}.
+{penalty}
+Баланс: {balance}.{progress}"""
+penalty = "За просрочку задания спишется {points} балла(ов)."
+penalty_threshold = ""
+result = "{outcome}.\nБаланс: {balance}."
+skip_cooldown = "Скип снова доступен {date}."
+closed_with_reason = "Это задание уже закрыто. {outcome}."
+
+[ranking]
+row = "{place}. {alias} · {balance}{completed}"
+final = "Итоговый рейтинг"
+completed = " · полное прохождение"
+empty = "Рейтинг пока пуст."
+unranked = "вне рейтинга"
+own_place = "Ваше место: {place}. Баланс: {balance}."
+
+[participation]
+confirm_exit = "Выход необратим до конца этого сезона. Текущая пара закроется без изменения баллов."
+confirm_absence = "Текущая пара закроется без изменения баллов. Подбор возобновится завтра."
+status = "Участие: {status}."
+
+[notifications]
+game_started = "Игра началась! Бот уже подбирает пары. Если у тебя ещё нет анкеты, заполни её в профиле."
+request_changes = "Администратор попросил исправить анкету.\n\nЧто изменить: {reason}\n\nПосле сохранения анкеты бот снова будет подбирать тебе пары."
+winners = "\nПобедители"
+no_winners = "Нет победителей."
+completed = "\nПолное прохождение"
+no_completed = "Никто не завершил все встречи."
+final_summary = "Игра закончилась.\nИтоговый баланс: {balance}.\nВаше место: {place}."
+expiry = """Истекли 48 часов по заданию № {pair}.
+Изменение баланса: {delta:+d}. Баланс: {balance}.
+Участие: {status}."""
+admin_message = "Сообщение администратора\n\n{message}"
+
+[status]
+waiting_for_start = "Анкета принята. Игра ещё не началась."
+queued = "В очереди"
+inactive = "Неактивен"
+paired = "В паре"
+absent = "Отсутствует"
+exited = "Вышел"
+disqualified = "Удалён из игры"
+completed = "Полное прохождение"
+ended = "Сезон завершён"
+absent_until = "Отсутствует до {date}"
+
+[admission]
+pending = "На проверке"
+approved = "Принята"
+changes = "Нужна правка"
+
+[outcome]
+changes = "Анкета отправлена на правку"
+skip = "Скип"
+success = "Встреча подтверждена"
+wrong = "Ошибка в выборе фразы"
+expired = "Срок истёк"
+absence = "Отсутствие"
+exit = "Выход из игры"
+break = "Разрыв администратором"
+disqualified = "Удаление участника"
+season_end = "Конец сезона"
+
+[admin]
+new_season_started = "Новый сезон начался. Архив прошлого сезона сохранён в файле {filename}."
+admin_badge = "Администратор · {name}"
+unregistered_admin = "Администратор {id} · анкета не заполнена"
+changes_prompt = "Напиши, что нужно исправить в анкете. Игрок получит твой текст."
+changes_preview = "Отправить запрос на правку? Текущая пара игрока закроется без изменения баллов.\n\nЧто изменить: {reason}"
+season_panel = "{title}\n\n{status}"
+season_preparation = "Анкеты принимаются. Автоматический подбор включится после старта игры."
+season_running = "Игра идёт. Пары подбираются каждые {minutes} мин."
+history_row = "№ {pair} · {partner} · {created}\n{outcome}{delta}{timing}"
+pair_member = "{name} · {status}"
+pair_result = "{outcome} · {date}"
+first_required = "Сначала выберите первого участника."
+pick_first = "Выберите первого участника"
+pick_second = "Выберите второго участника"
+pair_active = "Активна"
+history_empty = "Пар пока нет."
+answer_right = "Верно"
+answer_wrong = "Ошибка"
+message_enqueued = "Сообщение поставлено в очередь. Статус доступен в разделе «Доставка сообщений»."
+search_prompt = "Введите имя, класс или псевдоним."
+break_reason_prompt = "Введите обязательную причину разрыва."
+disqualification_reason_prompt = "Напиши причину удаления участника."
+audit_success = "Выполнено"
+repeat_forbidden = "Повтор запрещён"
+repeat_allowed = "Повтор разрешён"
+people_count = "{title}. Найдено: {count}."
+person_card = """{fields}
+
+Telegram ID: {telegram_id}
+Анкета: {admission}
+Участие: {participation}
+Доступность доставки: {delivery}
+Баланс: {balance}
+Получено пар: {pairs}
+Успешных встреч: {meetings}
+Скипы: {skips} ({skip_rate}%)
+Ошибки: {errors} ({error_rate}%)"""
+last_skip = "\nПоследний скип: {date}."
+active_pair_button = "Текущая пара № {pair}"
+history_actor = ", инициатор {alias}"
+history_delta = ", баллы {delta:+d}"
+history_answer = ", ответ через {seconds} с"
+pair_count = "Активных пар: {count}"
+pair_button = "Пара № {pair}"
+pair_card = "Пара № {pair} · создана {created} · срок {deadline}"
+answer_time = ", через {seconds} с"
+message_preview = "Получатель: {alias}\n\n{body}"
+disqualification_preview = "Участник потеряет доступ к игре.\nПричина: {reason}"
+break_preview = "Подтвердите разрыв пары № {pair}.\nПричина: {reason}"
+manual_pair_preview = "Создать пару для {first} и {second}?"
+message_prompt = "Введите сообщение для {alias}."
+
+[delivery]
+row = "№ {id} · {kind} · {recipient} · {status}{error}"
+error_suffix = " · {error}"
+available = "доступна"
+unavailable = "недоступна"
+pending = "Ожидает"
+retry = "Повторить"
+sent = "Отправлено"
+undeliverable = "Недоставляемо"
+obsolete = "Устарело"
+new_task = "Новое задание"
+expiry = "Просрочка"
+final = "Итоги"
+network_error = "Сетевая ошибка Telegram"
+http_error = "Telegram HTTP {code}"
+api_error = "Telegram API {code}"
+chat_not_found = "Чат недоступен"
+recipient_unavailable = "Получатель недоступен"
+count = "Отправок и недоставленных игровых сообщений: {count}"
+
+[commands]
+admin = "Открыть админ-панель"
+start = "Открыть меню игры"
+cancel = "Отменить ввод"
+
+[errors]
+new_season_unavailable = "Создать новый сезон можно после завершения текущего."
+season_archive_failed = "Не удалось записать архив. Новый сезон пока не начался."
+profile_unavailable = "Анкета недоступна."
+pair_unavailable = "Пара недоступна."
+rate_limit = "Слишком много действий. Попробуйте чуть позже."
+confirmation_stale = "Это подтверждение устарело."
+confirmation_unknown = "Подтверждение устарело."
+button_stale = "Кнопка устарела."
+pair_already_closed = "Пара уже закрыта или недоступна."
+player_unavailable_now = "Этот участник сейчас недоступен."
+two_players_required = "Выберите двух разных участников."
+player_unavailable = "Участник недоступен."
+admin_required = "Это действие доступно администратору."
+registration_unavailable = "Сейчас приём анкет закрыт."
+profile_edit_unavailable = "Сейчас изменить анкету нельзя."
+season_already_started = "Этот сезон уже запускали."
+finish_unavailable = "Завершить можно только открытый сезон."
+duplicate_description = "Такое описание уже есть. Придумайте другое."
+duplicate_alias = "Этот псевдоним занят. Выберите другой."
+profile_already_reviewed = "Анкета уже обработана или недоступна."
+profile_changed = "Анкета обновилась. Откройте её заново."
+review_closed = "Проверка анкет сейчас закрыта."
+season_inactive = "Сезон сейчас не идёт."
+player_already_paired = "У одного из участников уже есть активная пара."
+match_unavailable = "Один из участников недоступен для подбора."
+repeat_forbidden = "Эту комбинацию сейчас нельзя назначить повторно."
+pair_closed = "Пара уже закрыта."
+task_unavailable = "Задание недоступно."
+task_deadline = "Срок задания закончился."
+answer_already_sent = "Ваш ответ уже принят."
+answer_invalid = "Выберите один из вариантов в задании."
+participation_unavailable = "Участие сейчас изменить нельзя."
+absence_unavailable = "Отметить отсутствие сейчас нельзя."
+task_changed = "Задание изменилось. Откройте управление участием заново."
+disqualification_unavailable = "Этого участника уже убрали из игры."
+admin_pair_changed = "Текущая пара изменилась. Откройте анкету заново."
+
+[validation]
+search_length = "Введите от 1 до 80 символов для поиска."
+class_format = "Напиши номер класса и одну букву. Например, 9А или 11Б."
+text_length = "Введите от 1 до {limit} символов."
+field_length = "Введите от {min_length} до {max_length} символов в одну строку."
+
+[secrets]
+# Ровно 20 разных фраз. После изменения новый банк применяется к новым парам.
+phrases = [
+    "Мандариновый телескоп",
+    "Снежный граммофон",
+    "Вафельный спутник",
+    "Янтарный компас",
+    "Карамельная комета",
+    "Еловый дирижёр",
+    "Шоколадный дирижабль",
+    "Серебряный ластик",
+    "Варежка астронома",
+    "Лимонная акварель",
+    "Ягодный калейдоскоп",
+    "Иней на скрипке",
+    "Зонтик пингвина",
+    "Ледяная карусель",
+    "Какао с облаками",
+    "Чернильный фонарь",
+    "Сугроб в кармане",
+    "Корица на Луне",
+    "Бархатная снежинка",
+    "Апельсиновый метроном",
+]

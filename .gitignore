@@ -1,6 +1,5 @@
 __pycache__/
 data/
 .env
-season.toml
 .venv/
-texts.toml
+season.toml
