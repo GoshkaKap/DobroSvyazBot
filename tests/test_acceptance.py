@@ -141,6 +141,35 @@ class Acceptance(unittest.TestCase):
             g.now += 2 * PAIR_SECONDS
             self.assertFalse(g.compatible(b, a))
 
+    def test_admin_can_repeat_pairs_that_automatic_matching_rejects(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            a, b = self.roster(game, 2)
+            first = game.assign(a, b)
+            game.skip(1, first)
+            self.assertEqual(game.match(), [])
+            with self.assertRaises(Refused):
+                game.assign(a, b)
+            repeated = game.assign(a, b, ADMIN)
+            with self.assertRaises(Refused):
+                game.assign(a, b, ADMIN)
+            game.answer(1, repeated, game.assignment(repeated, a)["correct"])
+            game.answer(2, repeated, game.assignment(repeated, b)["correct"])
+            self.assertEqual(game.participant(a)["status"], "completed")
+            game.user(ADMIN)
+            admin = Interface(game, ADMIN, 1)
+            choices = admin.on_callback("pair_first:0")
+            self.assertIn(f"first:{a}", [value for row in choices.rows for _, value in row])
+            choices = admin.on_callback(f"first:{a}")
+            self.assertIn(f"second:{b}", [value for row in choices.rows for _, value in row])
+            confirmation = admin.on_callback(f"second:{b}")
+            admin.on_callback(confirmation.rows[0][0][1])
+            manual = game.active(a)
+            self.assertTrue(manual["manual"])
+            game.break_pair(ADMIN, manual["id"], "Тест", False)
+            self.assertEqual(game.participant(a)["status"], "completed")
+            self.assertEqual(game.match(), [])
+
     def test_answers_persist_and_updates_are_idempotent(self):
         with transaction(self.db) as db:
             g = Game(db, self.c)

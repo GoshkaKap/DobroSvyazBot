@@ -403,7 +403,7 @@ class Interface:
             if query:
                 entries = [(label, callback) for label, callback in entries if query in normalize(label)]
         else:
-            people = [p for p in people if self.g.eligible(p) and p["id"] != first]
+            people = [p for p in people if self.g.eligible(p, manual=True) and p["id"] != first]
             prefix = "first" if mode == "pair_first" else "second"
             entries = [(" · ".join(filter(None, (p["name"], p["class"], p["alias"]))), f"{prefix}:{p['id']}")
                        for p in people]
@@ -798,7 +798,7 @@ class Interface:
                 self.clear()
             return self.people(pid, command)
         if command == "first":
-            if not self.g.eligible(self.g.participant(pid)):
+            if not self.g.eligible(self.g.participant(pid), manual=True):
                 raise Refused(t("errors.player_unavailable_now"))
             self.dialog("choose_second", {"first": pid})
             return self.people(0, "pair_second")

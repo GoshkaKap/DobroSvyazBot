@@ -406,8 +406,9 @@ class Game:
                     WHERE season=? AND telegram_id=? AND status='pending' AND kind='correction'""",
                  self.id, telegram_id)
 
-    def eligible(self, person):
-        return bool(person and person["admission"] == "approved" and person["status"] == "queued"
+    def eligible(self, person, *, manual=False):
+        statuses = {"queued", "completed"} if manual else {"queued"}
+        return bool(person and person["admission"] == "approved" and person["status"] in statuses
                     and self.one("SELECT deliverable FROM users WHERE telegram_id=?", person["telegram_id"])[0])
 
     def compatible(self, a, b):
@@ -433,9 +434,9 @@ class Game:
         people = [self.participant(a), self.participant(b)]
         if any(self.active(person_id) for person_id in (a, b)):
             raise Refused(t("errors.player_already_paired"))
-        if not all(self.eligible(p) for p in people):
+        if not all(self.eligible(p, manual=admin is not None) for p in people):
             raise Refused(t("errors.match_unavailable"))
-        if not self.compatible(a, b):
+        if admin is None and not self.compatible(a, b):
             raise Refused(t("errors.repeat_forbidden"))
         pair_id = self.run("""INSERT INTO pairs(season,a,b,created,deadline,manual,bank_version)
                               VALUES(?,?,?,?,?,?,?)""",
@@ -527,7 +528,7 @@ class Game:
             person = self.participant(pid)
             if person["status"] == "paired":
                 self.set_status(pid, "inactive")
-                if outcome == "success" and self.has_completed(pid):
+                if (outcome == "success" or pair["manual"]) and self.has_completed(pid):
                     self.set_status(pid, "completed")
                 elif outcome != "end":
                     auto_after = self.now + TICK_SECONDS if outcome == "break" else self.now
