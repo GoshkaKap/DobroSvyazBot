@@ -324,6 +324,7 @@ class Interface:
         state, sequence = season["state"], season["sequence"]
         rows = [button(t("buttons.people"), "people:0"), button(t("buttons.pairs"), "pairs:0"),
                 button(t("buttons.create_pair"), "pair_first:0"), button(t("buttons.deliveries"), "delivery:0"),
+                button(t("buttons.skip_history"), "skip_history:0"),
                 button(t("buttons.readmission"), "readmission_list:0")]
         if state == "preparation":
             status = t("admin.season_preparation")
@@ -511,6 +512,23 @@ class Interface:
         rows.append(button(t("buttons.admin"), "admin"))
         return View("\n\n".join(lines), tuple(rows))
 
+    def skip_history(self, page):
+        count = self.g.one("SELECT COUNT(*) FROM pairs WHERE season=? AND outcome='skip'", self.g.id)[0]
+        size = 10
+        page = min(page, max(0, (count - 1) // size))
+        skips = self.g.all("""SELECT p.id,p.closed,actor.alias AS actor,target.alias AS target
+                             FROM pairs p JOIN participants actor ON actor.id=p.actor
+                             JOIN participants target ON target.id=CASE WHEN p.actor=p.a THEN p.b ELSE p.a END
+                             WHERE p.season=? AND p.outcome='skip'
+                             ORDER BY p.closed DESC,p.id DESC LIMIT ? OFFSET ?""", self.g.id, size, page * size)
+        lines = [t("buttons.skip_history")]
+        lines.extend(t("admin.skip_history_row", pair=row["id"], actor=row["actor"],
+                       target=row["target"], date=self.g.date(row["closed"])) for row in skips)
+        if not skips:
+            lines.append(t("admin.skip_history_empty"))
+        rows = pages(count, page, size, "skip_history") + [button(t("buttons.admin"), "admin")]
+        return View("\n\n".join(lines), tuple(rows))
+
     def pair_summary(self, pair, short=False):
         lines = [t("admin.pair_card",
                    pair=pair['id'], created=self.g.date(pair['created']),
@@ -638,7 +656,7 @@ class Interface:
             self.g.participation(self.uid, action, data["pair"])
             view = self.participation()
         elif action == "skip":
-            self.g.skip(self.uid, data["pair"])
+            self.g.skip_and_rematch(self.uid, data["pair"])
             view = self.result("skip")
         elif action == "manual":
             pair = self.g.assign(data["first"], data["second"], self.uid)
@@ -674,6 +692,7 @@ class Interface:
                   "readmission_list": 1, "readmission_review": 1, "readmission_decide": 2,
                   "people": 1, "pairs": 1, "delivery": 1, "person": 1,
                   "start_game": 1, "finish_season": 1, "new_season": 1, "season_rank": 2, "admin_account": 1,
+                  "skip_history": 1,
                   "pdetail": 1, "hist": 2, "search": 0, "all_people": 0, "changes": 1, "pair_first": 1,
                   "pair_second": 1, "first": 1, "second": 1, "dm": 1, "break": 1, "bk": 2, "dq": 1}
         if counts.get(command) != len(args):
@@ -740,7 +759,7 @@ class Interface:
             step, data, nonce = self.get_dialog()
             if step != "skip" or nonce != args[1] or data["pair"] != pid:
                 raise Refused(t("errors.confirmation_stale"))
-            self.g.skip(self.uid, pid)
+            self.g.skip_and_rematch(self.uid, pid)
             self.clear()
             return self.result("skip")
         self.g.admin(self.uid)
@@ -753,6 +772,8 @@ class Interface:
         return int(value)
 
     def admin_callback(self, command, args):
+        if command == "skip_history":
+            return self.skip_history(self.number(args[0]))
         if command in {"readmission_list", "readmission_review", "readmission_decide"}:
             value = self.number(args[0])
             if command == "readmission_list":

@@ -49,6 +49,7 @@ card = """{fields}
 Успешных встреч: {meetings}"""
 
 [buttons]
+skip_history = "История скипов"
 readmission_application = "Рассмотреть новую анкету"
 correction_disqualify = "Дисквалифицировать"
 readmission = "Заявки и правки"
@@ -187,6 +188,8 @@ disqualified = "Удаление участника"
 season_end = "Конец сезона"
 
 [admin]
+skip_history_row = "{date} · Задание № {pair}\nКто скипнул: {actor}\nКого скипнули: {target}"
+skip_history_empty = "В этом сезоне пока никто не скипал пары."
 pair_paused = "Таймер на паузе, анкета на проверке."
 new_season_started = "Новый сезон начался. Архив прошлого сезона сохранён в файле {filename}."
 admin_badge = "Администратор · {name}"

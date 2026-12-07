@@ -296,6 +296,40 @@ class Acceptance(unittest.TestCase):
             with self.assertRaises(Refused):
                 self.register(g, 1)
 
+    def test_skip_rematches_immediately_and_appears_in_admin_history(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c)
+            a, b, c = self.roster(game, 3)
+            first = game.assign(a, b)
+            player = Interface(game, 1, 1)
+            scheduled = game.season()["next_pairing"]
+
+            def skip(pair_id):
+                view = player.on_callback(f"skip:{pair_id}")
+                player.on_callback(view.rows[0][0][1])
+
+            skip(first)
+            self.assertEqual(game.pair(first)["outcome"], "skip")
+            second = game.active(a)
+            self.assertEqual({second["a"], second["b"]}, {a, c})
+            self.assertTrue(game.one("SELECT 1 FROM outbox WHERE kind='new' AND recipient=1 AND object_id=?", second["id"]))
+            self.assertIsNone(game.active(b))
+            self.assertEqual(game.season()["next_pairing"], scheduled)
+            game.now += SKIP_SECONDS
+            skip(second["id"])
+            self.assertIsNone(game.active(a))
+            self.assertTrue(game.eligible(game.participant(a)))
+            admin = Interface(game, ADMIN, 2)
+            self.assertIn(((t("buttons.skip_history"), "skip_history:0"),), admin.on_callback("admin").rows)
+            history = admin.on_callback("skip_history:0").text
+            new = t("admin.skip_history_row", pair=second["id"], actor="Псевдоним 1", target="Псевдоним 3",
+                    date=game.date(game.now))
+            old = t("admin.skip_history_row", pair=first, actor="Псевдоним 1", target="Псевдоним 2",
+                    date=game.date(game.now - SKIP_SECONDS))
+            self.assertLess(history.index(new), history.index(old))
+            with self.assertRaises(Refused):
+                player.on_callback("skip_history:0")
+
     def test_penalty_snapshot_and_deadline(self):
         with transaction(self.db) as db:
             g = Game(db, self.c)

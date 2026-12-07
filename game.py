@@ -470,9 +470,7 @@ class Game:
             self.audit(admin, "manual_pair", pair_id)
         return pair_id
 
-    def match(self):
-        if self.season()["state"] != "running":
-            return []
+    def matching_queue(self):
         rows = self.all("""SELECT p.id,q.joined FROM queue q JOIN participants p ON p.id=q.participant
                            JOIN users u ON u.telegram_id=p.telegram_id
                            WHERE p.season=? AND p.status='queued' AND p.admission='approved'
@@ -483,7 +481,12 @@ class Game:
             return (stats["successes"], stats["balance"], -stats["recent"], row["joined"])
 
         RANDOM.shuffle(rows)
-        remaining = {row["id"]: None for row in sorted(rows, key=priority)}
+        return [row["id"] for row in sorted(rows, key=priority)]
+
+    def match(self):
+        if self.season()["state"] != "running":
+            return []
+        remaining = dict.fromkeys(self.matching_queue())
         created = []
         for pid in list(remaining):
             if pid not in remaining:
@@ -583,6 +586,15 @@ class Game:
             raise Refused(t("task.skip_cooldown", date=self.date(last + SKIP_SECONDS)))
         self.run("UPDATE participants SET last_skip=? WHERE id=?", self.now, person["id"])
         self.close(pair, "skip", person["id"])
+
+    def skip_and_rematch(self, telegram_id, pair_id):
+        self.skip(telegram_id, pair_id)
+        pid = self.person(telegram_id)["id"]
+        waiting = self.matching_queue()
+        if pid in waiting:
+            partner = next((other for other in waiting if self.compatible(pid, other)), None)
+            if partner is not None:
+                self.assign(pid, partner)
 
     def participation(self, telegram_id, action, expected_pair):
         person = self.person(telegram_id)
