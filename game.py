@@ -197,6 +197,17 @@ class Game:
                  self.id, kind, recipient, object_id, event_key,
                  json.dumps(payload, ensure_ascii=False), self.now, admin)
 
+    def broadcast(self, admin, text):
+        self.admin(admin)
+        recipients = self.all("SELECT telegram_id FROM users WHERE deliverable=1 ORDER BY telegram_id")
+        if not recipients:
+            raise Refused(t("errors.broadcast_no_recipients"))
+        broadcast_id = self.audit(admin, "broadcast", 0, result=t("status.queued"))
+        for recipient in recipients:
+            uid = recipient["telegram_id"]
+            self.enqueue("broadcast", uid, broadcast_id, {"text": text}, f"broadcast:{broadcast_id}:{uid}", admin)
+        return len(recipients)
+
     def set_status(self, person_id, status):
         self.run("UPDATE participants SET status=? WHERE id=?", status, person_id)
         if status != "queued":
@@ -261,6 +272,10 @@ class Game:
                             name=excluded.name,class=excluded.class,alias=excluded.alias,alias_key=excluded.alias_key,
                             description=excluded.description,description_key=excluded.description_key,
                             admission=excluded.admission,
+                            moderation_version=participants.moderation_version+CASE WHEN
+                                participants.description<>excluded.description OR participants.status='dq' THEN 1 ELSE 0 END,
+                            moderation_approved=CASE WHEN participants.description<>excluded.description
+                                OR participants.status='dq' THEN 0 ELSE participants.moderation_approved END,
                             absent_until=CASE WHEN participants.status='dq' THEN NULL ELSE participants.absent_until END,
                             status=CASE WHEN participants.status='dq' THEN 'inactive' ELSE participants.status END,
                             approved_at=COALESCE(participants.approved_at,excluded.approved_at)""",
@@ -312,15 +327,13 @@ class Game:
             if not approved:
                 raise Refused(t("errors.button_stale"))
             person = self.correction_target(admin, request_id)
-            self.run("UPDATE participants SET admission='approved' WHERE id=?", person["id"])
-            if self.season()["state"] == "running":
+            self.run("UPDATE participants SET admission='approved',moderation_approved=1 WHERE id=?", person["id"])
+            season = self.season()
+            if season["state"] == "running":
                 self.admit(person["id"])
                 pair = self.active(person["id"])
-                if pair and pair["paused_at"] is not None and all(
-                    self.participant(pid)["admission"] == "approved" for pid in (pair["a"], pair["b"])
-                ):
-                    self.run("UPDATE pairs SET deadline=deadline+?,paused_at=NULL WHERE id=?",
-                             self.now - pair["paused_at"], pair["id"])
+                if pair and season["paused_at"] is None:
+                    self.resume_pairs(pair["id"])
             self.run("UPDATE readmission_requests SET status='approved' WHERE id=?", request_id)
             self.audit(admin, "correction_approved", request_id)
             self.enqueue("correction_approved", uid, request_id, {}, f"correction_approved:{request_id}")
@@ -343,6 +356,35 @@ class Game:
             raise Refused(t("errors.readmission_unavailable"))
         return person
 
+    def moderation_next(self, admin):
+        self.admin(admin)
+        return self.one("""SELECT * FROM participants WHERE season=? AND telegram_id<>?
+                         AND moderation_approved=0 AND admission IN ('approved','pending')
+                         AND status NOT IN ('dq','exited') ORDER BY id LIMIT 1""", self.id, admin)
+
+    def moderation_target(self, admin, pid, version):
+        self.admin(admin)
+        person = self.participant(pid)
+        if (person and person["telegram_id"] != admin and person["moderation_version"] == version
+                and not person["moderation_approved"] and person["admission"] in {"approved", "pending"}
+                and person["status"] not in {"dq", "exited"}):
+            return person
+        return None
+
+    def approve_moderation(self, admin, pid, version):
+        person = self.moderation_target(admin, pid, version)
+        if person is None:
+            raise Refused(t("errors.profile_changed"))
+        if person["admission"] == "pending":
+            correction = self.one("""SELECT id FROM readmission_requests WHERE season=? AND telegram_id=?
+                                     AND kind='correction' AND status='pending'""", self.id, person["telegram_id"])
+            if not correction:
+                raise Refused(t("errors.readmission_unavailable"))
+            self.decide_readmission(admin, correction["id"], True)
+        else:
+            self.run("UPDATE participants SET moderation_approved=1 WHERE id=?", pid)
+            self.audit(admin, "moderation_approved", pid)
+
     def update_profile_field(self, telegram_id, field, value):
         person = self.check_form(telegram_id)
         if not person:
@@ -359,10 +401,14 @@ class Game:
         needs_review = person["admission"] == "changes"
         if needs_review and value == person[field]:
             raise Refused(t("correction.must_change"))
+        refresh_review = needs_review or (field == "description" and value != person[field])
         values = (value, normalize(value)) if field in {"alias", "description"} else (value,)
         self.write_profile(f"""UPDATE participants SET {columns[field]},admission=?,
+                               moderation_version=moderation_version+?,
+                               moderation_approved=CASE WHEN ? THEN 0 ELSE moderation_approved END,
                                approved_at=COALESCE(approved_at,?) WHERE id=?""",
-                           *values, "pending" if needs_review else "approved", self.now, person["id"])
+                           *values, "pending" if needs_review else "approved", refresh_review, refresh_review,
+                           self.now, person["id"])
         if needs_review:
             profile = {key: value if key == field else person[key] for key in columns}
             self.enqueue_review(telegram_id, profile, "correction")
@@ -433,8 +479,11 @@ class Game:
     def assign(self, first, second, admin=None):
         if admin is not None:
             self.admin(admin)
-        if self.season()["state"] != "running":
+        season = self.season()
+        if season["state"] != "running":
             raise Refused(t("errors.season_inactive"))
+        if season["paused_at"] is not None:
+            raise Refused(t("task.season_paused"))
         if first == second:
             raise Refused(t("errors.two_players_required"))
         a, b = sorted((first, second))
@@ -484,7 +533,8 @@ class Game:
         return [row["id"] for row in sorted(rows, key=priority)]
 
     def match(self):
-        if self.season()["state"] != "running":
+        season = self.season()
+        if season["state"] != "running" or season["paused_at"] is not None:
             return []
         remaining = dict.fromkeys(self.matching_queue())
         created = []
@@ -554,6 +604,8 @@ class Game:
             raise Refused(t("errors.task_unavailable"))
         if pair["closed"] is not None:
             raise Refused(t("task.closed_with_reason", outcome=OUTCOMES[pair['outcome']]))
+        if not allow_paused and self.season()["paused_at"] is not None:
+            raise Refused(t("task.season_paused"))
         if pair["paused_at"] is not None and not allow_paused:
             raise Refused(t("task.paused"))
         if pair["paused_at"] is None and self.now >= pair["deadline"]:
@@ -681,6 +733,33 @@ class Game:
             self.run("UPDATE seasons SET next_pairing=? WHERE id=?",
                      self.now + self.c.match_interval_minutes * 60, self.id)
 
+    def pause_game(self, admin):
+        self.admin(admin)
+        season = self.season()
+        if season["state"] != "running" or season["paused_at"] is not None:
+            raise Refused(t("errors.pause_unavailable"))
+        self.advance()
+        self.run("UPDATE seasons SET paused_at=? WHERE id=?", self.now, self.id)
+        self.run("""UPDATE pairs SET paused_at=? WHERE season=? AND closed IS NULL AND paused_at IS NULL""",
+                 self.now, self.id)
+        self.audit(admin, "pause_game", 0)
+
+    def resume_game(self, admin, paused_at):
+        self.admin(admin)
+        season = self.season()
+        if season["state"] != "running" or season["paused_at"] is None or season["paused_at"] != paused_at:
+            raise Refused(t("errors.resume_unavailable"))
+        self.run("UPDATE seasons SET paused_at=NULL,next_pairing=next_pairing+? WHERE id=?",
+                 self.now - paused_at, self.id)
+        self.resume_pairs()
+        self.audit(admin, "resume_game", 0)
+
+    def resume_pairs(self, pair_id=None):
+        self.run("""UPDATE pairs SET deadline=deadline+?-paused_at,paused_at=NULL
+                    WHERE season=? AND closed IS NULL AND paused_at IS NOT NULL AND id=COALESCE(?,id)
+                    AND NOT EXISTS (SELECT 1 FROM participants p WHERE p.id IN (pairs.a,pairs.b)
+                                    AND p.admission<>'approved')""", self.now, self.id, pair_id)
+
     def archive_season(self):
         season = self.season()
         participants = []
@@ -734,9 +813,9 @@ class Game:
         self.run("INSERT INTO seasons(id,zone,version,series,sequence) VALUES(?,?,?,?,?)",
                  new_id, self.c.zone.key, self.c.version, self.c.id, previous["sequence"] + 1)
         self.run("""INSERT INTO participants(season,telegram_id,name,class,alias,alias_key,description,
-                                             description_key,admission,approved_at)
+                                             description_key,admission,approved_at,moderation_approved)
                     SELECT ?,telegram_id,name,class,alias,alias_key,description,description_key,
-                           CASE WHEN admission='pending' THEN 'changes' ELSE admission END,approved_at
+                           CASE WHEN admission='pending' THEN 'changes' ELSE admission END,approved_at,moderation_approved
                     FROM participants WHERE season=? AND status NOT IN ('exited','dq')""", new_id, old_id)
         self.audit(admin, "archive_season", previous["sequence"], archive.name)
         self.id = new_id
@@ -746,7 +825,7 @@ class Game:
 
     def scheduled_pairing(self):
         season = self.season()
-        if season["state"] != "running":
+        if season["state"] != "running" or season["paused_at"] is not None:
             return []
         if season["next_pairing"] is not None and self.now < season["next_pairing"]:
             return []
@@ -754,7 +833,8 @@ class Game:
         return self.match()
 
     def advance(self):
-        if self.season()["state"] != "running":
+        season = self.season()
+        if season["state"] != "running" or season["paused_at"] is not None:
             return False
         due = self.all("""SELECT * FROM pairs WHERE season=? AND closed IS NULL AND paused_at IS NULL AND deadline<=?
                           ORDER BY deadline,id""", self.id, self.now)
@@ -795,5 +875,5 @@ class Game:
             self.enqueue("final", person["telegram_id"], pid, {"parts": parts}, f"final:{self.id}:{pid}")
             if person["status"] != "completed":
                 self.set_status(pid, "ended")
-        self.run("UPDATE seasons SET state='ended',next_pairing=NULL WHERE id=?", self.id)
+        self.run("UPDATE seasons SET state='ended',next_pairing=NULL,paused_at=NULL WHERE id=?", self.id)
         self.audit(admin, "finish_season", 0)

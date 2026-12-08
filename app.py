@@ -106,6 +106,10 @@ class Application:
             view = View(view)
         markup = view.markup()
         try:
+            if callback and view.send_new:
+                self.bot.send_message(uid, view.text, reply_markup=markup)
+                self.bot.edit_message_reply_markup(uid, callback.message.message_id)
+                return
             if callback:
                 try:
                     self.bot.edit_message_text(view.text, uid, callback.message.message_id, reply_markup=markup)
@@ -124,6 +128,10 @@ class Application:
             g = Game(db, self.config, now)
             row = g.one("""SELECT o.* FROM outbox o JOIN seasons s ON s.id=o.season
                            WHERE s.series=? AND o.status IN ('pending','retry')
+                           AND (s.paused_at IS NULL OR o.kind NOT IN ('new','started'))
+                           AND (o.kind<>'new' OR NOT EXISTS (
+                               SELECT 1 FROM pairs p WHERE p.id=o.object_id AND p.closed IS NULL
+                               AND p.paused_at IS NOT NULL))
                            AND o.next_attempt<=? ORDER BY o.id LIMIT 1""", g.c.id, g.now)
             if not row:
                 return None

@@ -632,6 +632,95 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(buttons[f"admin_account:{ADMIN + 1}"], t("admin.unregistered_admin", id=ADMIN + 1))
             self.assertIsNone(game.person(ADMIN + 1))
 
+    def test_moderation_shows_only_hints_and_sends_the_next_card(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            self.register(game, ADMIN)
+            first = self.register(game, 1)
+            second = self.register(game, 2)
+            first_hint = game.participant(first)["description"]
+            second_hint = game.participant(second)["description"]
+
+        _, denied = self.app.process(self.callback(1, 200, "moderation"), START)
+        self.assertEqual(denied, t("errors.admin_required"))
+        _, panel = self.app.process(self.callback(ADMIN, 201, "admin"), START)
+        self.assertIn(((t("buttons.moderation"), "moderation"),), panel.rows)
+        _, card = self.app.process(self.callback(ADMIN, 202, "moderation"), START)
+        self.assertEqual(card.text, first_hint)
+        old_approval = card.rows[0][0][1]
+        update = self.callback(ADMIN, 203, old_approval)
+        uid, next_card = self.app.process(update, START)
+        self.assertEqual(next_card.text, second_hint)
+        self.app.reply(update, uid, next_card)
+        self.telegram.send_message.assert_called_once()
+        self.assertEqual(self.telegram.send_message.call_args.args, (ADMIN, second_hint))
+        self.telegram.edit_message_reply_markup.assert_called_once_with(ADMIN, 1)
+
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            admin = Interface(game, ADMIN, 204)
+            self.assertEqual(game.participant(first)["admission"], "approved")
+            self.assertEqual(game.participant(first)["moderation_approved"], 1)
+            game.update_profile_field(1, "name", "Другое имя")
+            self.assertEqual(admin.on_callback("moderation").text, second_hint)
+            game.update_profile_field(1, "description", "Новая версия подсказки игрока")
+            game.update_profile_field(1, "description", first_hint)
+            current = admin.on_callback(old_approval)
+            self.assertEqual(current.text, first_hint)
+            self.assertNotEqual(current.rows[0][0][1], old_approval)
+            next_card = admin.on_callback(current.rows[0][0][1])
+            done = admin.on_callback(next_card.rows[2][0][1])
+            self.assertEqual(done.text, t("moderation.empty"))
+            self.assertEqual(game.participant(second)["status"], "dq")
+            self.assertEqual(game.season()["state"], "preparation")
+
+    def test_moderation_and_correction_notices_share_decisions(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            paired, partner, waiting = self.roster(game, 3)
+            pair = game.assign(paired, partner)
+            game.user(ADMIN)
+            admin = Interface(game, ADMIN, 301)
+            card = admin.on_callback("moderation")
+            admin.on_callback(card.rows[1][0][1])
+            preview = admin.on_text("Уточни подсказку")
+            next_card = admin.on_callback(preview.rows[0][0][1])
+            self.assertTrue(next_card.send_new)
+            self.assertEqual(next_card.text, game.participant(partner)["description"])
+            self.assertEqual(game.active(paired)["id"], pair)
+            waiting_card = admin.on_callback(next_card.rows[0][0][1])
+            admin.event = 302
+            admin.on_callback(waiting_card.rows[1][0][1])
+            preview = admin.on_text("Уточни подсказку")
+            admin.on_callback(preview.rows[0][0][1])
+            self.assertFalse(game.eligible(game.participant(waiting)))
+            self.assertFalse(game.eligible(game.participant(waiting), manual=True))
+
+            game.update_profile_field(1, "description", "Уточнённая подсказка первого игрока")
+            game.update_profile_field(3, "description", "Уточнённая подсказка третьего игрока")
+            self.assertFalse(game.eligible(game.participant(waiting)))
+            request_id = game.one("SELECT id FROM readmission_requests WHERE telegram_id=1 AND status='pending'")[0]
+            notice = admin.readmission_review(request_id)
+            admin.event = 303
+            admin.on_callback(notice.rows[2][0][1])
+            preview = admin.on_text("Нужна ещё одна примета")
+            admin.on_callback(preview.rows[0][0][1])
+            card = admin.on_callback("moderation")
+            self.assertEqual(card.text, game.participant(waiting)["description"])
+            admin.on_callback(card.rows[0][0][1])
+            self.assertTrue(game.eligible(game.participant(waiting)))
+            self.assertEqual(game.one("SELECT status FROM readmission_requests WHERE telegram_id=3")[0], "approved")
+
+            game.update_profile_field(1, "description", "Подсказка с дополнительной приметой")
+            card = admin.on_callback("moderation")
+            request_id = game.one("SELECT id FROM readmission_requests WHERE telegram_id=1 AND status='pending'")[0]
+            notice = admin.readmission_review(request_id)
+            admin.on_callback(notice.rows[0][0][1])
+            self.assertEqual(game.active(paired)["id"], pair)
+            self.assertIsNone(game.active(paired)["paused_at"])
+            done = admin.on_callback(card.rows[0][0][1])
+            self.assertEqual(done.text, t("moderation.empty"))
+
     def test_correction_pauses_pair_until_admin_approval(self):
         with transaction(self.db) as db:
             game = Game(db, self.c)
@@ -701,7 +790,7 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(game.one("SELECT COUNT(*) FROM outbox WHERE event_key=?", key)[0], 1)
 
         row, notice = self.app.next_delivery(START)
-        approve = (t("buttons.allow_readmission"), f"readmission_decide:{request_id}:1")
+        approve = (t("buttons.confirm"), f"readmission_decide:{request_id}:1")
         self.assertEqual(row["recipient"], ADMIN)
         self.assertIn((approve,), notice.rows)
         _, card = self.app.process(self.callback(ADMIN, 401, f"person:{pid}"), START)
@@ -946,6 +1035,7 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(game.season()["state"], "preparation")
             self.assertEqual(game.person(1)["status"], "inactive")
             self.assertEqual(game.person(2)["admission"], "approved")
+            self.assertEqual(game.moderation_next(ADMIN)["description"], "Описание 1")
             game.start_game(ADMIN)
             self.assertIsNotNone(game.active(game.person(1)["id"]))
             self.assertEqual(game.one("SELECT COUNT(*) FROM roster")[0], 2)
@@ -992,6 +1082,145 @@ class Acceptance(unittest.TestCase):
         copy_database(backup, recovered)
         with transaction(recovered) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ledger").fetchone()[0], 4)
+
+    def test_broadcast_before_launch_requires_admin_and_confirmation(self):
+        def send_text(event, body):
+            update = types.Update.de_json({"update_id": event, "message": {
+                "from": {"id": ADMIN, "is_bot": False, "first_name": "Админ"},
+                "chat": {"id": ADMIN, "type": "private"}, "message_id": event, "date": START, "text": body,
+            }})
+            return self.app.process(update, START)[1]
+
+        def press(uid, event, data):
+            return self.app.process(self.callback(uid, event, data), START)[1]
+
+        with transaction(self.db) as db:
+            g = Game(db, self.c, START)
+            self.register(g, 1)
+            profile = dict(g.person(1))
+            g.user(2)
+            g.user(3)
+            g.run("UPDATE users SET deliverable=0 WHERE telegram_id=3")
+
+        self.assertIn(((t("buttons.broadcast"), "broadcast"),), press(ADMIN, 1, "admin").rows)
+        self.assertEqual(press(2, 2, "broadcast"), t("errors.admin_required"))
+        press(ADMIN, 3, "broadcast")
+        preview = send_text(4, "Когда начнём игру?\nРасскажем завтра 🎄")
+        confirm, cancel = (row[0][1] for row in preview.rows)
+        self.assertIsNone(self.app.next_delivery(START))
+        press(ADMIN, 5, cancel)
+        self.assertEqual(press(ADMIN, 6, confirm), t("errors.confirmation_stale"))
+
+        press(ADMIN, 7, "broadcast")
+        message = "Сегодня продолжаем собирать анкеты 🎄"
+        preview = send_text(8, message)
+        confirm = preview.rows[0][0][1]
+        self.assertIn(message, preview.text)
+        self.assertEqual(press(ADMIN, 9, confirm).text, t("admin.broadcast_enqueued", count=3))
+        self.assertEqual(press(ADMIN, 10, confirm), t("errors.confirmation_stale"))
+        self.assertEqual(self.app.process(self.callback(ADMIN, 9, confirm), START), (None, None))
+        self.assertIn(t("buttons.broadcast"), press(ADMIN, 11, "delivery:0").text)
+
+        app = Application(self.db, self.c, self.telegram)
+        for uid in (1, 2, ADMIN):
+            row, delivery = app.next_delivery(START)
+            self.assertEqual((row["recipient"], row["kind"]), (uid, "broadcast"))
+            self.assertEqual(delivery.text, t("notifications.admin_message", message=message))
+            app.delivery_result(row, now=START)
+        self.assertIsNone(app.next_delivery(START))
+        with transaction(self.db) as db:
+            g = Game(db, self.c, START)
+            self.assertEqual(g.season()["state"], "preparation")
+            self.assertEqual(dict(g.person(1)), profile)
+            self.assertEqual(g.one("SELECT COUNT(*) FROM outbox WHERE kind='broadcast' AND status='sent'")[0], 3)
+
+    def test_season_pause_holds_assignments_and_keeps_remaining_time(self):
+        resume_at = START + PAIR_SECONDS + 100
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            game.user(9)
+            a, b, c, _ = self.roster(game, 4)
+            pair = game.assign(a, b)
+            season = game.season()
+            deadline = game.pair(pair)["deadline"]
+            correct = game.assignment(pair, a)["correct"]
+            pause = f"pause_game:{season['sequence']}"
+            game.enqueue("dm", 1, a, {"text": "Объявление на выходные"}, "weekend-announcement", ADMIN)
+
+        _, refused = self.app.process(self.callback(1, 200, pause), START)
+        self.assertEqual(refused, t("errors.admin_required"))
+        _, panel = self.app.process(self.callback(ADMIN, 201, pause), START)
+        self.assertIn(t("admin.season_paused"), panel.text)
+        resume = next(cb for row in panel.rows for _, cb in row if cb.startswith("resume_game:"))
+
+        app = Application(self.db, self.c, self.telegram)
+        row, announcement = app.next_delivery(resume_at)
+        self.assertEqual(row["kind"], "dm")
+        self.assertIn("Объявление на выходные", announcement.text)
+        app.delivery_result(row, now=resume_at)
+        self.assertIsNone(app.next_delivery(resume_at))
+        _, task = app.process(self.callback(1, 202, "task"), resume_at)
+        self.assertEqual(task.text, t("task.season_paused"))
+        _, refused = app.process(self.callback(1, 203, f"ans:{pair}:{correct}"), resume_at)
+        self.assertEqual(refused, t("task.season_paused"))
+
+        with transaction(self.db) as db:
+            game = Game(db, self.c, resume_at)
+            self.assertFalse(game.advance())
+            self.assertFalse(game.scheduled_pairing())
+            with self.assertRaises(Refused):
+                game.skip(1, pair)
+            with self.assertRaises(Refused):
+                game.assign(c, self.register(game, 5), ADMIN)
+            self.assertEqual(game.active(a)["id"], pair)
+            self.assertEqual(game.stats(a)["balance"], 0)
+            self.assertIsNone(game.assignment(pair, a)["answered"])
+
+        _, panel = app.process(self.callback(ADMIN, 204, resume), resume_at)
+        self.assertIn(t("admin.season_running", minutes=self.c.match_interval_minutes), panel.text)
+        with transaction(self.db) as db:
+            game = Game(db, self.c, resume_at)
+            self.assertEqual(game.id, season["id"])
+            self.assertIsNone(game.season()["paused_at"])
+            self.assertEqual(game.season()["next_pairing"], season["next_pairing"] + resume_at - START)
+            self.assertEqual(game.pair(pair)["deadline"], deadline + resume_at - START)
+        row, _ = app.next_delivery(resume_at)
+        self.assertEqual(row["kind"], "started")
+        app.delivery_result(row, now=resume_at)
+        row, task = app.next_delivery(resume_at)
+        self.assertEqual(row["kind"], "new")
+        self.assertIn(f"choose:{pair}", task.markup().to_json())
+        _, result = app.process(self.callback(1, 205, f"ans:{pair}:{correct}"), resume_at)
+        self.assertIn(t("task.answer_received"), result.text)
+
+    def test_season_pause_overlaps_with_profile_correction(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            a, b, c, d = self.roster(game, 4)
+            first = game.assign(a, b)
+            second = game.assign(c, d)
+            original = game.pair(first)["deadline"]
+            game.now = START + 10
+            game.request_changes(ADMIN, a, "Уточни подсказку", form_revision(game.participant(a)), 301)
+            game.now = START + 20
+            game.pause_game(ADMIN)
+            game.now = START + 30
+            game.request_changes(ADMIN, c, "Уточни подсказку", form_revision(game.participant(c)), 302)
+            game.update_profile_field(1, "description", "Уточнённая подсказка первого игрока")
+            request_id = game.one("SELECT id FROM readmission_requests WHERE telegram_id=1")[0]
+            game.decide_readmission(ADMIN, request_id, True)
+            self.assertEqual(game.pair(first)["paused_at"], START + 10)
+            game.now = START + 50
+            game.resume_game(ADMIN, START + 20)
+            self.assertIsNone(game.pair(first)["paused_at"])
+            self.assertEqual(game.pair(first)["deadline"], original + 40)
+            self.assertEqual(game.pair(second)["paused_at"], START + 20)
+            game.now = START + 70
+            game.update_profile_field(3, "description", "Уточнённая подсказка третьего игрока")
+            request_id = game.one("SELECT id FROM readmission_requests WHERE telegram_id=3")[0]
+            game.decide_readmission(ADMIN, request_id, True)
+            self.assertIsNone(game.pair(second)["paused_at"])
+            self.assertEqual(game.pair(second)["deadline"], original + 50)
 
     def test_worker_actual_payload_and_telegram_error(self):
         with transaction(self.db) as db:

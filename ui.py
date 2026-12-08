@@ -31,6 +31,7 @@ EDIT_FIELDS = {
 class View(NamedTuple):
     text: str
     rows: tuple = ()
+    send_new: bool = False
 
     def markup(self):
         return InlineKeyboardMarkup([
@@ -210,13 +211,15 @@ class Interface:
 
     def task(self, pair_id=None, choosing=False):
         person = self.linked()
+        navigation = (button(t("buttons.task_history"), "task_history:0"),
+                      ((t("buttons.refresh"), "task"), (t("buttons.menu"), "home")))
+        if self.g.season()["paused_at"] is not None:
+            return View(t("task.season_paused"), navigation)
         if pair_id is not None:
             person, pair = self.g.own_active(self.uid, pair_id, allow_paused=True)
         else:
             pair = self.g.active(person["id"])
         stat = self.g.stats(person["id"])
-        navigation = (button(t("buttons.task_history"), "task_history:0"),
-                      ((t("buttons.refresh"), "task"), (t("buttons.menu"), "home")))
         if pair and pair["paused_at"] is not None:
             return View(t("task.paused"), (button(t("buttons.profile"), "profile"),) + navigation)
         if not pair:
@@ -320,23 +323,65 @@ class Interface:
 
     def admin(self):
         self.g.admin(self.uid)
+        step, data, _ = self.get_dialog()
+        if ("moderation_version" in data or step == "write_broadcast"
+                or (step == "confirm" and data["action"] == "broadcast")):
+            self.clear()
         season = self.g.season()
         state, sequence = season["state"], season["sequence"]
         rows = [button(t("buttons.people"), "people:0"), button(t("buttons.pairs"), "pairs:0"),
-                button(t("buttons.create_pair"), "pair_first:0"), button(t("buttons.deliveries"), "delivery:0"),
+                button(t("buttons.broadcast"), "broadcast"),
+                button(t("buttons.deliveries"), "delivery:0"),
                 button(t("buttons.skip_history"), "skip_history:0"),
+                button(t("buttons.moderation"), "moderation"),
                 button(t("buttons.readmission"), "readmission_list:0")]
+        paused_at = season["paused_at"]
+        if paused_at is None:
+            rows.insert(2, button(t("buttons.create_pair"), "pair_first:0"))
         if state == "preparation":
             status = t("admin.season_preparation")
             rows.insert(0, button(t("buttons.start_game"), f"start_game:{sequence}"))
         elif state == "running":
-            status = t("admin.season_running", minutes=self.g.c.match_interval_minutes)
             rows.insert(0, button(t("buttons.finish_season"), f"finish_season:{sequence}"))
+            if paused_at is None:
+                status = t("admin.season_running", minutes=self.g.c.match_interval_minutes)
+                rows.insert(0, button(t("buttons.pause_game"), f"pause_game:{sequence}"))
+            else:
+                status = t("admin.season_paused")
+                rows.insert(0, button(t("buttons.resume_game"), f"resume_game:{sequence}:{paused_at}"))
         else:
             status = t("status.ended")
             rows.insert(0, button(t("buttons.new_season"), f"new_season:{sequence}"))
         rows.append(button(t("buttons.menu"), "home"))
         return View(t("admin.season_panel", title=t("buttons.admin"), status=status), tuple(rows))
+
+    def moderation_feed(self, *, send_new=False):
+        person = self.g.moderation_next(self.uid)
+        back = button(t("buttons.admin"), "admin")
+        if person is None:
+            return View(t("moderation.empty"), (button(t("buttons.refresh"), "moderation"), back), send_new)
+        prefix = f"moderate:{person['id']}:{person['moderation_version']}"
+        rows = (button(t("buttons.confirm"), f"{prefix}:ok"),
+                button(t("buttons.request_changes"), f"{prefix}:changes"),
+                button(t("buttons.correction_disqualify"), f"{prefix}:dq"), back)
+        return View(person["description"], rows, send_new)
+
+    def moderate(self, pid, version, action):
+        if action not in {"ok", "changes", "dq"}:
+            raise Refused(t("errors.button_stale"))
+        person = self.g.moderation_target(self.uid, pid, version)
+        if person is None:
+            return self.moderation_feed()
+        if action == "changes":
+            self.dialog("changes_reason", {"pid": pid, "revision": form_revision(person),
+                                          "moderation_version": version})
+            return View(t("admin.changes_prompt"), (button(t("buttons.cancel"), "moderation"),))
+        if action == "ok":
+            self.g.approve_moderation(self.uid, pid, version)
+        else:
+            pair = self.g.active(pid)
+            self.g.disqualify(self.uid, pid, t("moderation.disqualification_reason"), pair["id"] if pair else None)
+        return self.moderation_feed(send_new=True)
 
     def readmission_profile(self):
         status = self.g.readmission_status(self.uid)
@@ -369,7 +414,7 @@ class Interface:
     def review_actions(self, request):
         prefix = f"readmission_decide:{request['id']}"
         if request["kind"] == "correction":
-            return [button(t("buttons.allow_readmission"), f"{prefix}:1"),
+            return [button(t("buttons.confirm"), f"{prefix}:1"),
                     button(t("buttons.correction_disqualify"), f"{prefix}:dq"),
                     button(t("buttons.request_changes"), f"{prefix}:changes")]
         return [button(t("buttons.allow_readmission"), f"{prefix}:1"),
@@ -534,7 +579,10 @@ class Interface:
                    pair=pair['id'], created=self.g.date(pair['created']),
                    deadline=self.g.date(pair['deadline']),)]
         if pair["closed"] is None and pair["paused_at"] is not None:
-            lines.append(t("admin.pair_paused"))
+            if self.g.season()["paused_at"] is not None:
+                lines.append(t("task.season_paused"))
+            else:
+                lines.append(t("admin.pair_paused"))
         for pid in (pair["a"], pair["b"]):
             participant = self.g.participant(pid)
             info = self.g.assignment(pair["id"], pid)
@@ -569,7 +617,8 @@ class Interface:
         states = {"pending": t("delivery.pending"), "retry": t("delivery.retry"), "sent": t("delivery.sent"),
                   "undeliverable": t("delivery.undeliverable"), "obsolete": t("delivery.obsolete")}
         kinds = {"new": t("delivery.new_task"), "expired": t("delivery.expiry"), "final": t("delivery.final"),
-                 "dm": t("buttons.direct_message"), "changes": t("buttons.request_changes"),
+                 "dm": t("buttons.direct_message"), "broadcast": t("buttons.broadcast"),
+                 "changes": t("buttons.request_changes"),
                  "pair_closed": t("delivery.pair_closed"), "removed": t("delivery.removed"),
                  "correction_approved": t("delivery.readmission_result"),
                  "readmission": t("buttons.readmission"), "readmission_result": t("delivery.readmission_result"),
@@ -609,7 +658,7 @@ class Interface:
         if step and step.startswith("form_"):
             field = step.removeprefix("form_")
             return self.input_form(field, text, data) if text else self.form_prompt(field, nonce)
-        if step in {"search_text", "write_dm", "break_reason", "dq_reason", "changes_reason"}:
+        if step in {"search_text", "write_dm", "write_broadcast", "break_reason", "dq_reason", "changes_reason"}:
             self.g.admin(self.uid)
             if step == "search_text":
                 if text.startswith("@"):
@@ -618,7 +667,7 @@ class Interface:
                     raise Refused(t("validation.search_length"))
                 self.dialog("search", {"query": normalize(text)})
                 return self.people(0)
-            limit = 1500 if step == "write_dm" else 300
+            limit = 1500 if step in {"write_dm", "write_broadcast"} else 300
             if not 1 <= len(text) <= limit or any(not char.isprintable() and char != "\n" for char in text):
                 raise Refused(t("validation.text_length", limit=limit))
             if step == "write_dm":
@@ -626,12 +675,16 @@ class Interface:
                 body = t("notifications.admin_message", message=text)
                 return self.confirm("dm", {**data, "text": text}, t("admin.message_preview", alias=person["alias"], body=body),
                                     t("buttons.enqueue_message"), "admin")
+            if step == "write_broadcast":
+                body = t("notifications.admin_message", message=text)
+                return self.confirm("broadcast", {"text": text}, t("admin.broadcast_preview", body=body),
+                                    t("buttons.broadcast_send"), "admin")
             if step == "dq_reason":
                 return self.confirm("dq", {**data, "reason": text}, t("admin.disqualification_preview", reason=text),
                                     cancel="admin")
             if step == "changes_reason":
                 return self.confirm("changes", {**data, "reason": text}, t("admin.changes_preview", reason=text),
-                                    cancel="admin")
+                                    cancel="moderation" if "moderation_version" in data else "admin")
             nonce = self.dialog("break_choice", {**data, "reason": text})
             return View(t("admin.break_preview", pair=data['pair'], reason=text),
                         (button(t("buttons.break_allow_repeat"), f"bk:{nonce}:0"),
@@ -666,8 +719,11 @@ class Interface:
             view = self.participant(data["pid"])
         elif action == "changes":
             self.rate("dm", 60, 5)
+            from_feed = "moderation_version" in data
+            if from_feed and not self.g.moderation_target(self.uid, data["pid"], data["moderation_version"]):
+                raise Refused(t("errors.profile_changed"))
             self.g.request_changes(self.uid, data["pid"], data["reason"], data["revision"], self.event)
-            view = self.participant(data["pid"])
+            view = self.moderation_feed(send_new=True) if from_feed else self.participant(data["pid"])
         elif action == "dm":
             self.rate("dm", 60, 5)
             person = self.g.participant(data["pid"])
@@ -675,6 +731,10 @@ class Interface:
                            f"dm:{self.event}", self.uid)
             self.g.audit(self.uid, "message", person["id"], result=t("status.queued"))
             view = View(t("admin.message_enqueued"),
+                        (button(t("buttons.deliveries"), "delivery:0"), button(t("buttons.admin"), "admin")))
+        elif action == "broadcast":
+            count = self.g.broadcast(self.uid, data["text"])
+            view = View(t("admin.broadcast_enqueued", count=count),
                         (button(t("buttons.deliveries"), "delivery:0"), button(t("buttons.admin"), "admin")))
         else:
             raise Refused(t("errors.confirmation_unknown"))
@@ -691,8 +751,9 @@ class Interface:
                   "no_name": 1, "edit_field": 2, "clear_name": 1, "ok": 1, "admin": 0,
                   "readmission_list": 1, "readmission_review": 1, "readmission_decide": 2,
                   "people": 1, "pairs": 1, "delivery": 1, "person": 1,
-                  "start_game": 1, "finish_season": 1, "new_season": 1, "season_rank": 2, "admin_account": 1,
-                  "skip_history": 1,
+                  "start_game": 1, "pause_game": 1, "resume_game": 2, "finish_season": 1, "new_season": 1,
+                  "season_rank": 2, "admin_account": 1,
+                  "skip_history": 1, "broadcast": 0, "moderation": 0, "moderate": 3,
                   "pdetail": 1, "hist": 2, "search": 0, "all_people": 0, "changes": 1, "pair_first": 1,
                   "pair_second": 1, "first": 1, "second": 1, "dm": 1, "break": 1, "bk": 2, "dq": 1}
         if counts.get(command) != len(args):
@@ -772,6 +833,16 @@ class Interface:
         return int(value)
 
     def admin_callback(self, command, args):
+        if command == "moderation":
+            _, data, _ = self.get_dialog()
+            if "moderation_version" in data:
+                self.clear()
+            return self.moderation_feed()
+        if command == "moderate":
+            return self.moderate(self.number(args[0]), self.number(args[1]), args[2])
+        if command == "broadcast":
+            self.dialog("write_broadcast", {})
+            return View(t("admin.broadcast_prompt"), (button(t("buttons.cancel"), "admin"),))
         if command == "skip_history":
             return self.skip_history(self.number(args[0]))
         if command in {"readmission_list", "readmission_review", "readmission_decide"}:
@@ -804,6 +875,14 @@ class Interface:
                 filename = self.g.new_season(self.uid)
                 panel = self.admin()
                 return panel._replace(text=t("admin.new_season_started", filename=filename) + "\n\n" + panel.text)
+            return self.admin()
+        if command in {"pause_game", "resume_game"}:
+            if self.number(args[0]) != self.g.season()["sequence"]:
+                raise Refused(t("errors.button_stale"))
+            if command == "pause_game":
+                self.g.pause_game(self.uid)
+            else:
+                self.g.resume_game(self.uid, self.number(args[1]))
             return self.admin()
         if command == "search":
             self.dialog("search_text", {})
@@ -839,6 +918,8 @@ class Interface:
             self.dialog("break_reason", {"pair": pid})
             return View(t("admin.break_reason_prompt"), (button(t("buttons.cancel"), "admin"),))
         if command in {"pair_first", "pair_second"}:
+            if self.g.season()["paused_at"] is not None:
+                raise Refused(t("task.season_paused"))
             if command == "pair_first":
                 self.clear()
             return self.people(pid, command)
