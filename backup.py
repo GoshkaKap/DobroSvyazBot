@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from app import DEFAULT_DB, copy_database
 
 
-RETENTION = timedelta(days=14)
+RETENTION = timedelta(days=3)
 BACKUP_NAME = re.compile(r"game-[0-9]{8}T[0-9]{12}Z\.sqlite3")
 
 
