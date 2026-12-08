@@ -69,16 +69,16 @@ chmod 600 .env
 
 ### Почасовые копии на сервере
 
-Запускайте команды от пользователя бота. Пример для проекта в `/root/DobroSvyazBot` и виртуального окружения `.venv`. Если у бота свой путь к базе, добавьте `--db` с этим путём и в ручную команду, и в cron.
+Запускайте команды от пользователя бота. Пример для проекта в `/root/DobroSvyazBot` и системного Python `/usr/bin/python3`. Если бот использует другой интерпретатор или путь к базе, укажите нужный Python или добавьте `--db` с нужным путём и в ручную команду, и в cron.
 
 ```sh
-/root/DobroSvyazBot/.venv/bin/python /root/DobroSvyazBot/backup.py /var/backups/dobrosvyaz
+/usr/bin/python3 /root/DobroSvyazBot/backup.py /var/backups/dobrosvyaz
 ```
 
 Убедитесь, что первая копия создана. Затем добавьте строку в `crontab -e`. Для другого пользователя укажите доступную ему папку вне проекта с правами `700`.
 
 ```cron
-0 * * * * /usr/bin/timeout --signal=INT --kill-after=30s 10m /root/DobroSvyazBot/.venv/bin/python /root/DobroSvyazBot/backup.py /var/backups/dobrosvyaz 2>&1 | /usr/bin/logger -t dobrosvyaz-backup
+0 * * * * /usr/bin/timeout --signal=INT --kill-after=30s 10m /usr/bin/python3 /root/DobroSvyazBot/backup.py /var/backups/dobrosvyaz 2>&1 | /usr/bin/logger -t dobrosvyaz-backup
 ```
 
 Скрипт сохраняет проверенные копии работающей SQLite-базы и после успешного копирования удаляет копии старше 3 дней. На сервере с systemd журнал доступен через `journalctl -t dobrosvyaz-backup`. Перед обновлением запустите ручную команду ещё раз. Храните зашифрованную копию на отдельном устройстве или в независимом хранилище на случай потери сервера. Архивы сезонов из папки `archives` следует сохранять отдельно.

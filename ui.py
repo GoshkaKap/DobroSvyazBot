@@ -67,10 +67,11 @@ def clipped(text, maximum):
 
 
 class Interface:
-    def __init__(self, game, telegram_id, event_id):
+    def __init__(self, game, telegram_id, event_id, *, bot_username=None):
         self.g = game
         self.uid = telegram_id
         self.event = event_id
+        self.bot_username = bot_username
 
     def get_dialog(self):
         row = self.g.one("SELECT * FROM dialogs WHERE season=? AND user=?", self.g.id, self.uid)
@@ -90,9 +91,20 @@ class Interface:
         rows = [button(t("buttons.task"), "task"), button(t("buttons.profile"), "profile"),
                 button(t("buttons.task_history"), "task_history:0"), button(t("buttons.ranking"), "rank:0"),
                 ((t("buttons.rules"), "rules"), (t("buttons.participation"), "participation"))]
+        if self.g.person(self.uid):
+            rows.append(button(t("buttons.invite_friend"), "referrals"))
         if self.uid in self.g.c.admins:
             rows.append(button(t("buttons.admin"), "admin"))
         return View(t("profile.game_title"), tuple(rows))
+
+    def referrals(self):
+        self.linked()
+        if not self.bot_username:
+            raise Refused(t("referrals.unavailable"))
+        code = self.g.referral_code(self.uid)
+        link = f"https://t.me/{self.bot_username}?start=ref_{code}"
+        return View(t("referrals.screen", link=link, count=self.g.referral_count(self.uid)),
+                    (button(t("buttons.menu"), "home"),))
 
     def status(self, person):
         if person["status"] == "absent":
@@ -662,6 +674,7 @@ class Interface:
                  "dm": t("buttons.direct_message"), "broadcast": t("buttons.broadcast"),
                  "changes": t("buttons.request_changes"),
                  "pair_closed": t("delivery.pair_closed"), "removed": t("delivery.removed"),
+                 "referral_bonus": t("delivery.referral_bonus"),
                  "correction_approved": t("delivery.readmission_result"),
                  "readmission": t("buttons.readmission"), "readmission_result": t("delivery.readmission_result"),
                  "started": t("buttons.start_game")}
@@ -685,6 +698,9 @@ class Interface:
         text = text.strip()
         command = extract_command(text)
         if command == "start":
+            parts = text.split(maxsplit=1)
+            if len(parts) == 2 and re.fullmatch(r"ref_[0-9a-f]{32}", parts[1]):
+                self.g.bind_referral(self.uid, parts[1].removeprefix("ref_"))
             return self.start()
         if command in {"menu", "cancel"}:
             self.clear()
@@ -792,7 +808,7 @@ class Interface:
         if not isinstance(raw, str) or not 1 <= len(raw) <= 64:
             raise Refused(t("errors.button_stale"))
         command, *args = raw.split(":")
-        counts = {"home": 0, "task": 0, "profile": 0, "rules": 0, "participation": 0, "form": 0,
+        counts = {"home": 0, "task": 0, "profile": 0, "rules": 0, "participation": 0, "form": 0, "referrals": 0,
                   "absence": 0, "return_from_absence": 0, "exit": 0, "rank": 1, "task_history": 1,
                   "choose": 1, "ans": 2, "skip": 1, "skip_ok": 2,
                   "no_name": 1, "skip_description": 1, "edit_field": 2, "clear_name": 1, "ok": 1, "admin": 0,
@@ -808,7 +824,7 @@ class Interface:
         if command == "admin":
             return self.admin()
         menus = {"home": self.main, "task": self.task, "profile": self.profile,
-                 "rules": self.rules, "participation": self.participation}
+                 "rules": self.rules, "participation": self.participation, "referrals": self.referrals}
         if command in menus:
             self.clear()
             return menus[command]()

@@ -144,6 +144,22 @@ class Game:
     def participant(self, person_id):
         return self.one("SELECT * FROM participants WHERE season=? AND id=?", self.id, person_id)
 
+    def referral_code(self, telegram_id):
+        self.run("""INSERT INTO referral_codes(telegram_id,code) VALUES(?,?)
+                    ON CONFLICT(telegram_id) DO NOTHING""", telegram_id, secrets.token_hex(16))
+        return self.one("SELECT code FROM referral_codes WHERE telegram_id=?", telegram_id)["code"]
+
+    def bind_referral(self, telegram_id, code):
+        self.run("""INSERT INTO referrals(invited,inviter)
+                    SELECT ?,telegram_id FROM referral_codes WHERE code=? AND telegram_id<>?
+                    AND NOT EXISTS (SELECT 1 FROM participants WHERE telegram_id=?)
+                    ON CONFLICT(invited) DO NOTHING""", telegram_id, code, telegram_id, telegram_id)
+
+    def referral_count(self, telegram_id):
+        return self.one("""SELECT COUNT(*) FROM referrals r WHERE r.inviter=?
+                           AND EXISTS (SELECT 1 FROM participants p WHERE p.telegram_id=r.invited)""",
+                        telegram_id)[0]
+
     def pair(self, pair_id):
         return self.one("SELECT * FROM pairs WHERE season=? AND id=?", self.id, pair_id)
 
@@ -159,12 +175,11 @@ class Game:
             """SELECT COUNT(*) AS assigned,
                 COALESCE(SUM(p.outcome='success'),0) AS successes,
                 COALESCE(SUM(p.outcome='success' AND p.closed>=?),0) AS recent,
-                COALESCE(SUM(l.delta),0) AS balance,
+                COALESCE((SELECT SUM(delta) FROM point_entries WHERE participant=?),0) AS balance,
                 COALESCE(SUM(p.outcome='skip' AND p.actor=a.participant),0) AS skips,
                 COALESCE(SUM(p.outcome='wrong' AND p.actor=a.participant),0) AS errors
                FROM assignments a JOIN pairs p ON p.id=a.pair
-               LEFT JOIN ledger l ON l.pair=a.pair AND l.participant=a.participant
-               WHERE a.participant=?""", self.now - self.c.activity_hours * 3600, person_id)
+               WHERE a.participant=?""", self.now - self.c.activity_hours * 3600, person_id, person_id)
 
     def assignment_history(self, person_id, limit, offset):
         return self.all("""SELECT p.*,a.description,a.answered,l.delta
@@ -179,11 +194,11 @@ class Game:
             return self.all("SELECT * FROM final_ranking WHERE season=? ORDER BY place,alias,participant", self.id)
         return self.all(
             """WITH balances AS (
-                SELECT p.id AS participant,p.alias,COALESCE(SUM(l.delta),0) AS balance,
+                SELECT p.id AS participant,p.alias,
+                    COALESCE((SELECT SUM(delta) FROM point_entries WHERE participant=p.id),0) AS balance,
                     p.status='completed' AS completed
-                FROM participants p LEFT JOIN ledger l ON l.participant=p.id
+                FROM participants p
                 WHERE p.season=? AND p.approved_at IS NOT NULL AND p.status NOT IN ('exited','dq')
-                GROUP BY p.id
             ) SELECT *,RANK() OVER (ORDER BY balance DESC) AS place
               FROM balances ORDER BY place,alias,participant""", self.id)
 
@@ -564,6 +579,21 @@ class Game:
                                         pid, self.id, pid, pid)}
         return roster - {pid} <= met
 
+    def award_referrals(self, pair, closing):
+        referrals = self.all("""SELECT friend.id AS invited, inviter.id AS recipient, r.inviter,
+                                    COALESCE((SELECT SUM(delta) FROM point_entries
+                                              WHERE participant=inviter.id),0) AS balance
+                                FROM participants friend JOIN referrals r ON r.invited=friend.telegram_id
+                                JOIN participants inviter ON inviter.telegram_id=r.inviter
+                                    AND inviter.season=friend.season
+                                WHERE friend.id IN (?,?) ORDER BY friend.id""", pair["a"], pair["b"])
+        for referral in referrals:
+            points = max(1, 5 - max(0, referral["balance"]) // 10)
+            self.run("INSERT INTO referral_ledger VALUES(?,?,?,?,?)",
+                     pair["id"], referral["invited"], referral["recipient"], points, closing)
+            self.enqueue("referral_bonus", referral["inviter"], pair["id"], {"points": points},
+                         f"referral_bonus:{pair['id']}:{referral['invited']}")
+
     def close(self, pair, outcome, actor=None, *, happened=None, forbid_repeat=False):
         pair_id = pair["id"]
         closing = self.now if happened is None else happened
@@ -580,6 +610,8 @@ class Game:
                           closing, outcome, actor, int(permanent), repeat_at, pair_id)
         if not result.rowcount:
             raise Refused(t("errors.pair_closed"))
+        if outcome == "success":
+            self.award_referrals(pair, closing)
         self.run("DELETE FROM active_slots WHERE pair=?", pair_id)
         if outcome == "expired":
             deltas = tuple(-self.assignment(pair_id, pid)["penalty"] for pid in (a, b))
@@ -785,6 +817,9 @@ class Game:
             "ranking": [dict(row) for row in self.rated()],
             "points_ledger": [dict(row) for row in self.all(
                 "SELECT l.* FROM ledger l JOIN pairs p ON p.id=l.pair WHERE p.season=? ORDER BY l.pair,l.participant", self.id)],
+            "referral_ledger": [dict(row) for row in self.all(
+                """SELECT l.* FROM referral_ledger l JOIN pairs p ON p.id=l.pair
+                   WHERE p.season=? ORDER BY l.pair,l.invited""", self.id)],
         }
         directory = Path(self.one("PRAGMA database_list")["file"]).parent / "archives"
         suffix = hashlib.sha256(self.id.encode()).hexdigest()[:12]

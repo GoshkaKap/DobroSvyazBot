@@ -45,6 +45,7 @@ def telegram_error(error):
 class Application:
     def __init__(self, path, config, bot):
         self.path, self.config, self.bot = path, config, bot
+        self.bot_username = None
         self.stop = threading.Event()
 
     def process(self, update, now=None):
@@ -77,7 +78,7 @@ class Application:
             if not reachable:
                 g.user(uid, reachable=True)
             g.sync_review_notices(uid)
-            ui = Interface(g, uid, update.update_id)
+            ui = Interface(g, uid, update.update_id, bot_username=self.bot_username)
             try:
                 ui.rate("interaction", 10, 25)
             except Refused as error:
@@ -152,6 +153,8 @@ class Application:
                 case "pair_closed":
                     view = View(t("notifications.pair_closed", pair=row["object_id"], outcome=OUTCOMES[data["outcome"]],
                                   delta=data["delta"], balance=data["balance"]), (button(t("buttons.task"), "task"),))
+                case "referral_bonus":
+                    view = View(t("referrals.bonus", points=data["points"]))
                 case "final":
                     sequence = g.season()["sequence"]
                     view = View(data["parts"][row["part"]], (button(t("ranking.final"), f"season_rank:{sequence}:0"),))
@@ -281,6 +284,7 @@ class Application:
     def run(self):
         if self.bot.get_webhook_info().url:
             raise ValueError("Для long polling сначала отключите действующий webhook")
+        self.bot_username = self.bot.get_me().username
         commands = [types.BotCommand("start", t("commands.start")), types.BotCommand("cancel", t("commands.cancel"))]
         self.bot.set_my_commands(commands)
         admin_commands = [*commands, types.BotCommand("admin", t("commands.admin"))]

@@ -443,6 +443,128 @@ class Acceptance(unittest.TestCase):
         _, view = app.process(self.callback(1, 11, "task"), START)
         self.assertIn(t("status.waiting_for_start"), view.text)
 
+    def test_referral_link_binds_only_the_first_valid_invitation_before_registration(self):
+        self.app.bot_username = "DobroSvyazTestBot"
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            self.register(game, 1)
+            self.register(game, 2)
+
+        def invite(uid, event):
+            _, view = self.app.process(self.callback(uid, event, "referrals"), START)
+            return view
+
+        def start(uid, event, payload=""):
+            update = types.Update.de_json({"update_id": event, "message": {
+                "message_id": event, "date": START, "from": {"id": uid, "is_bot": False, "first_name": "Участник"},
+                "chat": {"type": "private", "id": uid}, "text": f"/start {payload}",
+            }})
+            return self.app.process(update, START)[1]
+
+        _, menu = self.app.process(self.callback(1, 99, "home"), START)
+        self.assertIn(((t("buttons.invite_friend"), "referrals"),), menu.rows)
+        first = invite(1, 100)
+        second = invite(2, 101)
+        self.assertIn("https://t.me/DobroSvyazTestBot?start=ref_", first.text)
+        first_code = first.text.split("?start=")[1].split()[0]
+        second_code = second.text.split("?start=")[1].split()[0]
+        self.assertNotEqual(first_code, second_code)
+        self.assertIn(t("profile.ask_alias"), start(3, 102).text)
+        start(3, 103, "ref_" + "0" * 32)
+        start(3, 104, first_code)
+        start(3, 105, second_code)
+        start(1, 106, first_code)
+        start(2, 107, first_code)
+        self.assertEqual(invite(1, 108).text, first.text)
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            self.assertEqual([tuple(row) for row in game.all("SELECT invited,inviter FROM referrals")], [(3, 1)])
+            self.register(game, 3)
+        self.assertEqual(invite(1, 109).text, first.text.replace("друзей: 0", "друзей: 1"))
+
+    def test_referral_points_use_the_balance_before_the_pair_and_send_anonymous_notices(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            game.start_game(ADMIN)
+            inviter = self.register(game, 1)
+            other = self.register(game, 4)
+            opening_pair = game.assign(inviter, other)
+            game.skip(4, opening_pair)
+            code = game.referral_code(1)
+            for uid in (2, 3):
+                game.user(uid)
+                game.bind_referral(uid, code)
+            first = self.register(game, 2)
+            second = self.register(game, 3)
+            failed = game.assign(first, second)
+            assignment = game.assignment(failed, first)
+            wrong = next(code for code, _ in json.loads(assignment["options"]) if code != assignment["correct"])
+            self.assertEqual(game.answer(2, failed, wrong), "wrong")
+            self.assertEqual(game.stats(inviter)["balance"], 5)
+            pair = game.assign(first, second, ADMIN)
+            first_answer = game.assignment(pair, first)["correct"]
+            second_answer = game.assignment(pair, second)["correct"]
+            self.assertEqual(game.answer(2, pair, first_answer), "waiting")
+            self.assertEqual(game.stats(inviter)["balance"], 5)
+        answer = self.callback(3, 110, f"ans:{pair}:{second_answer}")
+        self.app.process(answer, START + 1)
+        self.assertEqual(self.app.process(answer, START + 1), (None, None))
+        self.app.process(self.callback(3, 111, f"ans:{pair}:{second_answer}"), START + 1)
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START + 1)
+            stats = game.stats(inviter)
+            self.assertEqual((stats["balance"], stats["assigned"], stats["successes"]), (15, 1, 0))
+            self.assertEqual([row["delta"] for row in game.all(
+                "SELECT delta FROM referral_ledger WHERE pair=? ORDER BY invited", pair)], [5, 5])
+            self.assertEqual(next(row["balance"] for row in game.rated() if row["participant"] == inviter), 15)
+            game.run("UPDATE outbox SET status='sent' WHERE kind<>'referral_bonus'")
+        for _ in range(2):
+            row, notice = self.app.next_delivery(START + 1)
+            self.assertEqual((row["kind"], row["recipient"]), ("referral_bonus", 1))
+            self.assertEqual(json.loads(row["payload"]), {"points": 5})
+            self.assertEqual(notice.text, t("referrals.bonus", points=5))
+            self.app.delivery_result(row, now=START + 1)
+        self.assertIsNone(self.app.next_delivery(START + 1))
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START + 2)
+            with_inviter = game.assign(inviter, first, ADMIN)
+            self.assertEqual(game.assignment(with_inviter, inviter)["start_balance"], 15)
+            game.answer(1, with_inviter, game.assignment(with_inviter, inviter)["correct"])
+            game.answer(2, with_inviter, game.assignment(with_inviter, first)["correct"])
+            self.assertEqual(game.stats(inviter)["balance"], 29)
+
+    def test_referral_link_survives_the_new_season_and_bonuses_reset(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            game.start_game(ADMIN)
+            inviter = self.register(game, 1)
+            code = game.referral_code(1)
+            game.user(2)
+            game.bind_referral(2, code)
+            friend = self.register(game, 2)
+            old_player = self.register(game, 3)
+            game.participation(3, "exit", None)
+            pair = game.assign(inviter, friend, ADMIN)
+            game.answer(1, pair, game.assignment(pair, inviter)["correct"])
+            game.answer(2, pair, game.assignment(pair, friend)["correct"])
+            game.finish(ADMIN)
+            self.assertEqual(game.rated()[0]["balance"], 15)
+            archive = self.db.parent / "archives" / game.new_season(ADMIN)
+            self.assertEqual(json.loads(archive.read_text())["referral_ledger"][0]["delta"], 5)
+            self.assertEqual(game.referral_code(1), code)
+            self.assertEqual(game.referral_count(1), 1)
+            self.assertIsNone(game.participant(old_player))
+            self.assertIsNone(game.person(3))
+            game.bind_referral(3, code)
+            self.assertIsNone(game.one("SELECT inviter FROM referrals WHERE invited=3"))
+            inviter, friend = (game.person(uid)["id"] for uid in (1, 2))
+            self.assertEqual(game.stats(inviter)["balance"], 0)
+            pair = game.assign(inviter, friend, ADMIN)
+            game.answer(1, pair, game.assignment(pair, inviter)["correct"])
+            game.answer(2, pair, game.assignment(pair, friend)["correct"])
+            self.assertEqual(game.stats(inviter)["balance"], 15)
+            self.assertFalse(game.all("PRAGMA foreign_key_check"))
+
     def test_profile_draft_and_edit(self):
         with transaction(self.db) as db:
             g = Game(db, self.c, START - 101)
