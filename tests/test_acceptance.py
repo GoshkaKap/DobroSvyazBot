@@ -415,22 +415,32 @@ class Acceptance(unittest.TestCase):
         self.assertIn(t("profile.ask_alias"), view.text)
         _, view = app.process(message(2, "Хвоя"), START - 5)
         self.assertIn(t("profile.ask_description"), view.text)
-        _, view = app.process(message(3, "Ношу зимний значок на рюкзаке"), START - 5)
+        appearance = "Кудрявые волосы\nКруглые очки"
+        _, view = app.process(message(3, appearance), START - 5)
+        self.assertIn(t("profile.ask_description_item"), view.text)
+        _, view = app.process(self.callback(1, 4, view.rows[0][0][1]), START - 5)
+        self.assertIn(t("profile.ask_description_place"), view.text)
+        _, view = app.process(message(5, "У окна"), START - 5)
+        self.assertIn(t("profile.ask_description_extra"), view.text)
+        _, view = app.process(message(6, "На длинной перемене"), START - 5)
         self.assertIn(t("profile.ask_class"), view.text)
-        _, view = app.process(message(4, "9 а"), START - 5)
+        _, view = app.process(message(7, "9 а"), START - 5)
         self.assertIn(t("profile.ask_name"), view.text)
-        skip_name = self.callback(1, 5, view.rows[0][0][1])
+        skip_name = self.callback(1, 8, view.rows[0][0][1])
         _, view = app.process(skip_name, START - 5)
         self.assertEqual(app.process(skip_name, START - 5), (None, None))
+        description = appearance + "\n\nУ окна\n\nНа длинной перемене"
         self.assertIn(t("profile.preview"), view.text)
+        self.assertIn(description, view.text)
         self.assertIn(t("profile.name_missing"), view.text)
-        _, view = app.process(self.callback(1, 7, view.rows[0][0][1]), START - 5)
+        _, view = app.process(self.callback(1, 9, view.rows[0][0][1]), START - 5)
+        self.assertIn(description, view.text)
         self.assertIn(t("admission.approved"), view.text)
         self.assertIn(((t("buttons.edit_profile"), "form"),), view.rows)
-        _, welcome = app.process(message(6, "/start"), START - 5)
+        _, welcome = app.process(message(10, "/start"), START - 5)
         self.assertIn(t("rules.quick"), welcome.text)
         self.assertNotIn(t("profile.ask_alias"), welcome.text)
-        _, view = app.process(self.callback(1, 10, "task"), START)
+        _, view = app.process(self.callback(1, 11, "task"), START)
         self.assertIn(t("status.waiting_for_start"), view.text)
 
     def test_profile_draft_and_edit(self):
@@ -441,7 +451,10 @@ class Acceptance(unittest.TestCase):
             self.assertIn(t("profile.ask_alias"), ui.on_text("/start").text)
             ui.on_text("Лёд")
             self.assertIn(t("profile.ask_description"), ui.on_text("/start").text)
-            ui.on_text("Серый шарф и белый рюкзак")
+            view = ui.on_text("Серый шарф и белый рюкзак")
+            self.assertIn(t("profile.ask_description_item"), ui.on_text("/start").text)
+            for _ in range(3):
+                view = ui.on_callback(view.rows[0][0][1])
             with self.assertRaises(Refused):
                 ui.on_text("8АБ")
             ui.on_text("10А")
@@ -460,7 +473,6 @@ class Acceptance(unittest.TestCase):
 
             expected = {"alias": "Лёд", "description": "Серый шарф и белый рюкзак", "class": "10А", "name": "Саша"}
             for field, value, saved in (("alias", "Мороз", "Мороз"),
-                                        ("description", "Чёрная куртка и зелёный шарф", "Чёрная куртка и зелёный шарф"),
                                         ("class", "11 б", "11Б")):
                 with self.subTest(field=field):
                     choose(field)
@@ -468,6 +480,27 @@ class Acceptance(unittest.TestCase):
                     self.assertIn(t("profile.field_saved"), result.text)
                     expected[field] = saved
                     self.assertEqual({key: g.person(1)[key] for key in expected}, expected)
+
+            view = choose("description")
+            first_skip = view.rows[0][0][1]
+            for _ in range(4):
+                view = ui.on_callback(view.rows[0][0][1])
+            self.assertIn(t("profile.description_required"), view.text)
+            with self.assertRaises(Refused):
+                ui.on_callback(first_skip)
+            with self.assertRaises(Refused):
+                ui.on_text("Я" * 501)
+            for _ in range(3):
+                view = ui.on_callback(view.rows[0][0][1])
+            description = "Зелёный\nшарф"
+            view = ui.on_text(description)
+            self.assertIn(t("profile.description_preview", description=description), view.text)
+            self.assertEqual(g.person(1)["description"], expected["description"])
+            result = ui.on_callback(view.rows[0][0][1])
+            self.assertIn(t("profile.field_saved"), result.text)
+            expected["description"] = description
+            self.assertEqual({key: g.person(1)[key] for key in expected}, expected)
+
             prompt = choose("name")
             clear_name = prompt.rows[0][0][1]
             ui.on_callback(clear_name)
@@ -750,10 +783,19 @@ class Acceptance(unittest.TestCase):
             old_description = game.assignment(pair, b)["description"]
             options = player.on_callback("form")
             callback = next(action for row in options.rows for _, action in row if action.endswith(":description"))
-            player.on_callback(callback)
+            view = player.on_callback(callback)
+            for _ in range(3):
+                view = player.on_callback(view.rows[0][0][1])
+            preview = player.on_text(game.participant(a)["description"])
             with self.assertRaises(Refused):
-                player.on_text(game.participant(a)["description"])
-            player.on_text("Ношу чёрную шапку и зелёный шарф")
+                player.on_callback(preview.rows[0][0][1])
+            view = player.on_callback("form")
+            callback = next(action for row in view.rows for _, action in row if action.endswith(":description"))
+            view = player.on_callback(callback)
+            for _ in range(3):
+                view = player.on_callback(view.rows[0][0][1])
+            preview = player.on_text("Ношу чёрную шапку и зелёный шарф")
+            player.on_callback(preview.rows[0][0][1])
             self.assertEqual(game.participant(a)["admission"], "pending")
             request_id = game.one("SELECT id FROM readmission_requests WHERE kind='correction'")[0]
             self.assertTrue(game.one("SELECT 1 FROM outbox WHERE kind='readmission' AND recipient=? AND object_id=?",

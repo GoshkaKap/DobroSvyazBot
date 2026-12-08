@@ -45,6 +45,10 @@ def form_revision(person):
 
 def validate_form_field(field, value):
     low, high = FORM_LIMITS[field]
+    if field == "description":
+        if not low <= len(value) <= high or any(not char.isprintable() and char != "\n" for char in value):
+            raise Refused(t("validation.description_length", limit=high))
+        return
     if not low <= len(value) <= high or not value.isprintable():
         raise Refused(t("validation.field_length", min_length=low, max_length=high))
 

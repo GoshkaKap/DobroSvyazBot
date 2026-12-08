@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from copy_text import secret_phrases
 
-FORM_LIMITS = {"name": (2, 80), "alias": (2, 32), "description": (20, 500)}
+FORM_LIMITS = {"name": (2, 80), "alias": (2, 32), "description": (1, 500)}
 PAIR_SECONDS = 48 * 3600
 SKIP_SECONDS = 2 * 3600
 TICK_SECONDS = 60
