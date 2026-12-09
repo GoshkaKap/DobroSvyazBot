@@ -193,7 +193,7 @@ class Game:
                WHERE a.participant=?""", self.now - self.c.activity_hours * 3600, person_id, person_id)
 
     def assignment_history(self, person_id, limit, offset):
-        return self.all("""SELECT p.*,a.description,a.answered,l.delta
+        return self.all("""SELECT p.*,a.description,a.partner_class,a.answered,l.delta
                            FROM assignments a JOIN pairs p ON p.id=a.pair
                            LEFT JOIN ledger l ON l.pair=a.pair AND l.participant=a.participant
                            WHERE p.season=? AND a.participant=?
@@ -553,9 +553,10 @@ class Game:
             correct = choices[0][0]
             RANDOM.shuffle(choices)
             stats = self.stats(pid)
-            self.run("""INSERT INTO assignments(pair,participant,description,phrase,options,correct,
-                        start_successes,start_balance,penalty) VALUES(?,?,?,?,?,?,?,?,?)""",
-                     pair_id, pid, people[other]["description"], phrase, json.dumps(choices, ensure_ascii=False),
+            self.run("""INSERT INTO assignments(pair,participant,description,partner_class,phrase,options,correct,
+                        start_successes,start_balance,penalty) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                     pair_id, pid, people[other]["description"], people[other]["class"], phrase,
+                     json.dumps(choices, ensure_ascii=False),
                      correct, stats["successes"], stats["balance"], self.penalty(stats["successes"], stats["balance"]))
             self.run("INSERT INTO active_slots VALUES(?,?)", pid, pair_id)
             self.set_status(pid, "paired")

@@ -742,6 +742,44 @@ class Acceptance(unittest.TestCase):
             with self.assertRaises(Refused):
                 ui.on_callback(f"task_history:{player}:0")
 
+    def test_assignment_sends_a_quote_and_keeps_the_original_partner_class_in_history(self):
+        description = "🧣 Шарф <синий> & белый\nНа рюкзаке надпись </blockquote>"
+        quote = ("Класс: 10Б\nОписание:\n<blockquote>🧣 Шарф &lt;синий&gt; &amp; белый\n"
+                 "На рюкзаке надпись &lt;/blockquote&gt;</blockquote>")
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            game.start_game(ADMIN)
+            player = self.register(game, 1)
+            partner = self.register(game, 2, description, class_label="10Б")
+            pair = game.assign(player, partner)
+
+        notification = self.app.next_delivery(START)
+        self.assertEqual(notification[0]["recipient"], 1)
+        self.assertIn(quote, notification[1].text)
+        with patch.object(self.app, "next_delivery", side_effect=[notification, None]):
+            self.app.deliver()
+        self.assertEqual(self.telegram.send_message.call_args.kwargs["parse_mode"], "HTML")
+
+        update = self.callback(1, 200, "task")
+        self.app.reply(update, *self.app.process(update, START))
+        edited = self.telegram.edit_message_text.call_args
+        self.assertIn(quote, edited.args[0])
+        self.assertEqual(edited.kwargs["parse_mode"], "HTML")
+
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START + 1)
+            game.break_pair(ADMIN, pair, "Проверка", False)
+            game.update_profile_field(2, "class", "11А")
+            game.update_profile_field(2, "description", "Другое описание")
+
+        update = self.callback(1, 201, "task_history:0")
+        self.app.reply(update, *self.app.process(update, START + 1))
+        edited = self.telegram.edit_message_text.call_args
+        self.assertIn(quote, edited.args[0])
+        self.assertNotIn("11А", edited.args[0])
+        self.assertNotIn("Другое описание", edited.args[0])
+        self.assertEqual(edited.kwargs["parse_mode"], "HTML")
+
     def test_only_admin_buttons_open_and_finish_season(self):
         later = START + 365 * 24 * 3600
         _, view = self.app.process(self.callback(ADMIN, 1, "admin"), later)

@@ -105,22 +105,22 @@ class Application:
             return
         if isinstance(view, str):
             view = View(view)
-        markup = view.markup()
+        options = view.message_options()
         try:
             if callback and view.send_new:
-                self.bot.send_message(uid, view.text, reply_markup=markup)
+                self.bot.send_message(uid, view.text, **options)
                 self.bot.edit_message_reply_markup(uid, callback.message.message_id)
                 return
             if callback:
                 try:
-                    self.bot.edit_message_text(view.text, uid, callback.message.message_id, reply_markup=markup)
+                    self.bot.edit_message_text(view.text, uid, callback.message.message_id, **options)
                     return
                 except apihelper.ApiTelegramException as error:
                     if "message is not modified" in error.description:
                         return
                     if error.error_code != 400:
                         raise
-            self.bot.send_message(uid, view.text, reply_markup=markup)
+            self.bot.send_message(uid, view.text, **options)
         except API_ERRORS as error:
             LOG.info("Ответ пользователю: %s", telegram_error(error)[1])
 
@@ -221,7 +221,7 @@ class Application:
             if view is None:
                 continue
             try:
-                self.bot.send_message(row["recipient"], view.text, reply_markup=view.markup())
+                self.bot.send_message(row["recipient"], view.text, **view.message_options())
             except API_ERRORS as error:
                 self.delivery_result(row, error)
                 if telegram_error(error)[0] == 429:

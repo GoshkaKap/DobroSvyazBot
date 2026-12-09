@@ -2,6 +2,7 @@
 import json
 import re
 import secrets
+from html import escape
 from typing import NamedTuple
 
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -36,12 +37,19 @@ class View(NamedTuple):
     text: str
     rows: tuple = ()
     send_new: bool = False
+    parse_mode: str | None = None
 
     def markup(self):
         return InlineKeyboardMarkup([
             [InlineKeyboardButton(title, callback_data=data) for title, data in row]
             for row in self.rows
         ])
+
+    def message_options(self):
+        options = {"reply_markup": self.markup()}
+        if self.parse_mode:
+            options["parse_mode"] = self.parse_mode
+        return options
 
 
 def button(title, data):
@@ -64,6 +72,13 @@ def left(seconds):
 
 def clipped(text, maximum):
     return text if len(text) <= maximum else text[:maximum - 1] + "…"
+
+
+def partner_description(assignment):
+    class_name = assignment["partner_class"]
+    class_line = t("task.partner_class", class_name=escape(class_name)) if class_name else ""
+    quote = f'<blockquote>{escape(assignment["description"], quote=False)}</blockquote>'
+    return class_line + t("task.partner_description", quote=quote)
 
 
 class Interface:
@@ -299,27 +314,26 @@ class Interface:
             rows.append(button(t("buttons.skip"), f"skip:{pair_id}"))
         else:
             progress += "\n" + t("task.skip_cooldown", date=self.g.date(last + SKIP_SECONDS))
-        text = (t("task.card",
-                  description=info['description'], secret=info['phrase'],
-                  remaining=left(pair["deadline"] - self.g.now), penalty=penalty, balance=stat["balance"],
-                  progress=progress,))
-        return View(text, tuple(rows) + navigation)
+        text = t("task.card", description=partner_description(info), secret=escape(info["phrase"]),
+                 remaining=escape(left(pair["deadline"] - self.g.now)), penalty=escape(penalty),
+                 balance=stat["balance"], progress=escape(progress))
+        return View(text, tuple(rows) + navigation, parse_mode="HTML")
 
     def task_history(self, page):
         person_id = self.linked()["id"]
         count = self.g.stats(person_id)["assigned"]
         size = 3
         page = min(page, max(0, (count - 1) // size))
-        lines = [t("buttons.task_history")]
+        lines = [escape(t("buttons.task_history"))]
         for pair in self.g.assignment_history(person_id, size, page * size):
             outcome = OUTCOMES.get(pair["outcome"], t("task.active_history"))
             delta = t("task.history_delta", points=pair["delta"]) if pair["delta"] is not None else ""
             lines.append(t("task.history_row", pair=pair["id"], date=self.g.date(pair["created"]),
-                           description=pair["description"], outcome=outcome, delta=delta))
+                           description=partner_description(pair), outcome=escape(outcome), delta=escape(delta)))
         if not count:
-            lines.append(t("task.history_empty"))
+            lines.append(escape(t("task.history_empty")))
         rows = pages(count, page, size, "task_history") + [button(t("buttons.task"), "task"), button(t("buttons.menu"), "home")]
-        return View("\n\n".join(lines), tuple(rows))
+        return View("\n\n".join(lines), tuple(rows), parse_mode="HTML")
 
     def penalty_text(self, info):
         if info["penalty"]:
