@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from telebot import types
@@ -38,9 +38,9 @@ class Acceptance(unittest.TestCase):
         with transaction(self.db) as db:
             Game(db, self.c, START - 1).initialize()
 
-    def register(self, game, uid, description=None, alias=None):
+    def register(self, game, uid, description=None, alias=None, *, class_label="9А"):
         game.user(uid)
-        game.save_form(uid, {"name": f"Игрок {uid}", "class": "9А", "alias": alias or f"Псевдоним {uid}",
+        game.save_form(uid, {"name": f"Игрок {uid}", "class": class_label, "alias": alias or f"Псевдоним {uid}",
                              "description": description or f"Подробное описание игрока номер {uid}"})
         return game.person(uid)["id"]
 
@@ -424,6 +424,7 @@ class Acceptance(unittest.TestCase):
         self.assertIn(t("profile.ask_description_extra"), view.text)
         _, view = app.process(message(6, "На длинной перемене"), START - 5)
         self.assertIn(t("profile.ask_class"), view.text)
+        self.assertNotIn(t("buttons.omit_name"), [label for row in view.rows for label, _ in row])
         _, view = app.process(message(7, "9 а"), START - 5)
         self.assertIn(t("profile.ask_name"), view.text)
         skip_name = self.callback(1, 8, view.rows[0][0][1])
@@ -635,17 +636,83 @@ class Acceptance(unittest.TestCase):
             with self.assertRaises(Refused):
                 ui.on_text("11АБ")
             self.assertEqual(g.person(1)["class"], "11Б")
-            ui.on_text("12A")
-            self.assertEqual(g.person(1)["class"], "12A")
+            with self.assertRaises(Refused):
+                ui.on_text("12A")
+            ui.on_text("11A")
+            self.assertEqual(g.person(1)["class"], "11A")
 
-    def test_class_checks_format_without_whitelist(self):
+    def test_class_checks_format_and_grade_range(self):
         with transaction(self.db) as db:
             game = Game(db, self.c, START)
-            for label, expected in (("8ё", "8Ё"), (" 12 z ", "12Z"), ("9 а", "9А")):
+            for label, expected in (("6Б", "6Б"), ("8ё", "8Ё"), (" 11 z ", "11Z"), ("9 а", "9А")):
                 self.assertEqual(game.class_label(label), expected)
-            for label in ("9", "А9", "9АБ", "9-А", "9\nА", "9🙂"):
+            for label in ("", "5А", "12А", "9", "А9", "9АБ", "9-А", "9\nА", "9🙂"):
                 with self.subTest(label=label), self.assertRaises(Refused):
                     game.class_label(label)
+
+    def test_automatic_pairing_prefers_other_classes_and_leaves_a_chance_for_classmates(self):
+        for index, (draw, expected_uid) in enumerate(((0.10, 3), (0.09, 2))):
+            with self.subTest(draw=draw), transaction(self.db) as db:
+                game = Game(db, self.c, START)
+                if index:
+                    game.finish(ADMIN)
+                    game.new_season(ADMIN)
+                else:
+                    game.start_game(ADMIN)
+                    for uid, label in enumerate(("8А", "8A", "8Б", "9А", "6А"), 1):
+                        self.register(game, uid, class_label=label)
+                    game.run("UPDATE participants SET class='12А' WHERE telegram_id=5")
+                with patch("game.RANDOM.shuffle"), patch("game.RANDOM.random", return_value=draw):
+                    pair_id, = game.match()
+                pair = game.pair(pair_id)
+                self.assertEqual(pair["a"], game.person(1)["id"])
+                self.assertEqual(pair["b"], game.person(expected_uid)["id"])
+                self.assertIsNone(game.active(game.person(4)["id"]))
+                self.assertIsNone(game.active(game.person(5)["id"]))
+
+    def test_skip_rematch_respects_categories_manual_pairs_and_active_class_edits(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            game.start_game(ADMIN)
+            player = self.register(game, 1, class_label="8А")
+            classmate = self.register(game, 2, class_label="8А")
+            older = self.register(game, 3, class_label="9А")
+            legacy = self.register(game, 4)
+            game.run("UPDATE participants SET class='12А' WHERE id=?", legacy)
+            with self.assertRaises(Refused):
+                game.assign(player, older)
+            with self.assertRaises(Refused):
+                game.assign(older, legacy)
+            pair = game.assign(player, older, ADMIN)
+            with self.assertRaisesRegex(Refused, t("errors.class_change_active")):
+                game.update_profile_field(1, "class", "10А")
+            game.skip_and_rematch(1, pair)
+            self.assertEqual(game.active(player)["b"], classmate)
+            self.assertIsNone(game.active(older))
+            self.assertIsNone(game.active(legacy))
+            game.break_pair(ADMIN, game.active(player)["id"], "Проверка", False)
+            game.update_profile_field(1, "class", "10А")
+            self.assertEqual(game.person(1)["class"], "10А")
+            self.assertTrue(game.assign(older, legacy, ADMIN))
+
+    def test_full_completion_tracks_only_the_current_category(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            game.start_game(ADMIN)
+            first = self.register(game, 1, class_label="6А")
+            second = self.register(game, 2, class_label="8А")
+            self.register(game, 3, class_label="9Б")
+            pair = game.assign(first, second)
+            game.answer(1, pair, game.assignment(pair, first)["correct"])
+            game.answer(2, pair, game.assignment(pair, second)["correct"])
+            self.assertTrue(game.has_completed(first))
+            self.assertEqual(game.participant(first)["status"], "completed")
+            self.register(game, 4, class_label="11Б")
+            self.assertEqual(game.participant(first)["status"], "completed")
+            game.update_profile_field(4, "class", "7А")
+            self.assertEqual(game.participant(first)["status"], "queued")
+            game.update_profile_field(4, "class", "11Б")
+            self.assertEqual(game.participant(first)["status"], "completed")
 
     def test_player_history_shows_own_results_and_has_pages(self):
         with transaction(self.db) as db:

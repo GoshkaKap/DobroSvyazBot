@@ -37,6 +37,17 @@ ADMISSION = {
     "pending": t("admission.pending"), "approved": t("admission.approved"), "changes": t("admission.changes"),
 }
 RANDOM = SystemRandom()
+CLASS_LABEL = re.compile(r"(6|7|8|9|10|11)[ \t]*([А-Яа-яЁёA-Za-z])")
+CLASS_LETTERS = str.maketrans("ABCEHKMOPTXY", "АВСЕНКМОРТХУ")
+SAME_CLASS_CHANCE = 0.10
+
+
+def class_category(label):
+    match = CLASS_LABEL.fullmatch(label)
+    if match:
+        return "6–8" if int(match[1]) <= 8 else "9–11"
+    return None
+
 
 def form_revision(person):
     fields = [person[key] for key in ("name", "class", "alias", "description")]
@@ -262,7 +273,7 @@ class Game:
         return row["status"] if row else None
 
     def class_label(self, value):
-        match = re.fullmatch(r"([0-9]+)[ \t]*([А-Яа-яЁёA-Za-z])", value.strip())
+        match = CLASS_LABEL.fullmatch(value.strip())
         if not match:
             raise Refused(t("validation.class_format"))
         number, letter = match.groups()
@@ -285,6 +296,9 @@ class Game:
         return True
 
     def store_profile(self, telegram_id, name, label, alias, description):
+        previous = self.person(telegram_id)
+        if previous and label != previous["class"] and self.active(previous["id"]):
+            raise Refused(t("errors.class_change_active"))
         self.write_profile("""INSERT INTO participants(season,telegram_id,name,class,alias,alias_key,description,
                                 description_key,admission,approved_at)
                             VALUES(?,?,?,?,?,?,?,?,'approved',?) ON CONFLICT(season,telegram_id) DO UPDATE SET
@@ -302,6 +316,8 @@ class Game:
                            normalize(description), self.now)
         if self.season()["state"] == "running":
             self.admit(self.person(telegram_id)["id"])
+            if previous:
+                self.refresh_class_completion(previous["class"], label)
 
     def submit_readmission(self, telegram_id, profile):
         status = self.readmission_status(telegram_id)
@@ -415,6 +431,8 @@ class Game:
         value = value.strip()
         if field == "class":
             value = self.class_label(value)
+            if value != person["class"] and self.active(person["id"]):
+                raise Refused(t("errors.class_change_active"))
         elif field != "name" or value:
             validate_form_field(field, value)
         needs_review = person["admission"] == "changes"
@@ -433,6 +451,8 @@ class Game:
             self.enqueue_review(telegram_id, profile, "correction")
         elif self.season()["state"] == "running":
             self.admit(person["id"])
+        if field == "class" and self.season()["state"] == "running":
+            self.refresh_class_completion(person["class"], value)
 
     def write_profile(self, sql, *params):
         try:
@@ -445,13 +465,15 @@ class Game:
             raise
 
     def admit(self, person_id):
+        person = self.participant(person_id)
         joined = self.run("INSERT OR IGNORE INTO roster VALUES(?,?)", self.id, person_id).rowcount
-        if joined:
-            # У всех прошедших игру появился новый напарник для полного прохождения.
-            for person in self.all("SELECT id FROM participants WHERE season=? AND status='completed'", self.id):
-                self.set_status(person["id"], "inactive")
-                self.queue(person["id"])
-        if not joined and self.participant(person_id)["status"] == "inactive" and self.has_completed(person_id):
+        category = class_category(person["class"])
+        if joined and category is not None:
+            for candidate in self.all("SELECT id,class FROM participants WHERE season=? AND status='completed'", self.id):
+                if class_category(candidate["class"]) == category and not self.has_completed(candidate["id"]):
+                    self.set_status(candidate["id"], "inactive")
+                    self.queue(candidate["id"])
+        if not joined and person["status"] == "inactive" and self.has_completed(person_id):
             self.set_status(person_id, "completed")
         else:
             self.queue(person_id)
@@ -511,8 +533,12 @@ class Game:
             raise Refused(t("errors.player_already_paired"))
         if not all(self.eligible(p, manual=admin is not None) for p in people):
             raise Refused(t("errors.match_unavailable"))
-        if admin is None and not self.compatible(a, b):
-            raise Refused(t("errors.repeat_forbidden"))
+        if admin is None:
+            first_category, second_category = (class_category(p["class"]) for p in people)
+            if first_category is None or first_category != second_category:
+                raise Refused(t("errors.match_unavailable"))
+            if not self.compatible(a, b):
+                raise Refused(t("errors.repeat_forbidden"))
         pair_id = self.run("""INSERT INTO pairs(season,a,b,created,deadline,manual,bank_version)
                               VALUES(?,?,?,?,?,?,?)""",
                            self.id, a, b, self.now, self.now + PAIR_SECONDS,
@@ -539,7 +565,7 @@ class Game:
         return pair_id
 
     def matching_queue(self):
-        rows = self.all("""SELECT p.id,q.joined FROM queue q JOIN participants p ON p.id=q.participant
+        rows = self.all("""SELECT p.id,p.class,q.joined FROM queue q JOIN participants p ON p.id=q.participant
                            JOIN users u ON u.telegram_id=p.telegram_id
                            WHERE p.season=? AND p.status='queued' AND p.admission='approved'
                            AND u.deliverable=1 AND q.auto_after<=?""", self.id, self.now)
@@ -548,36 +574,73 @@ class Game:
             stats = self.stats(row["id"])
             return (stats["successes"], stats["balance"], -stats["recent"], row["joined"])
 
-        RANDOM.shuffle(rows)
-        return [row["id"] for row in sorted(rows, key=priority)]
+        valid = [row for row in rows if class_category(row["class"]) is not None]
+        RANDOM.shuffle(valid)
+        return {row["id"]: row["class"] for row in sorted(valid, key=priority)}
+
+    def choose_partner(self, pid, label, candidates):
+        category = class_category(label)
+        class_key = label.translate(CLASS_LETTERS)
+        same_class = other_class = None
+        for other, other_label in candidates.items():
+            if class_category(other_label) != category or not self.compatible(pid, other):
+                continue
+            if class_key == other_label.translate(CLASS_LETTERS):
+                if same_class is None:
+                    same_class = other
+            elif other_class is None:
+                other_class = other
+            if same_class is not None and other_class is not None:
+                return same_class if RANDOM.random() < SAME_CLASS_CHANCE else other_class
+        return other_class if other_class is not None else same_class
 
     def match(self):
         season = self.season()
         if season["state"] != "running" or season["paused_at"] is not None:
             return []
-        remaining = dict.fromkeys(self.matching_queue())
+        remaining = self.matching_queue()
         created = []
         for pid in list(remaining):
             if pid not in remaining:
                 continue
-            del remaining[pid]
-            for other in remaining:
-                if self.compatible(pid, other):
-                    break
-            else:
+            label = remaining.pop(pid)
+            other = self.choose_partner(pid, label, remaining)
+            if other is None:
                 continue
             created.append(self.assign(pid, other))
             del remaining[other]
         return created
 
     def has_completed(self, pid):
-        roster = {row[0] for row in self.all("SELECT participant FROM roster WHERE season=?", self.id)}
+        person = self.participant(pid)
+        category = class_category(person["class"]) if person else None
+        if category is None:
+            return False
+        roster = {row["id"] for row in self.all("""SELECT p.id,p.class FROM roster r
+                                                  JOIN participants p ON p.id=r.participant WHERE r.season=?""", self.id)
+                  if class_category(row["class"]) == category}
         if pid not in roster or len(roster) < 2:
             return False
         met = {row[0] for row in self.all("""SELECT CASE WHEN a=? THEN b ELSE a END FROM pairs
                                            WHERE season=? AND outcome='success' AND (a=? OR b=?)""",
                                         pid, self.id, pid, pid)}
         return roster - {pid} <= met
+
+    def refresh_class_completion(self, previous, current):
+        old_category, new_category = class_category(previous), class_category(current)
+        if old_category == new_category:
+            return
+        players = self.all("""SELECT id,class,status FROM participants WHERE season=? AND admission='approved'
+                              AND status IN ('completed','inactive','queued','absent')""", self.id)
+        for player in players:
+            if class_category(player["class"]) not in (old_category, new_category):
+                continue
+            pid = player["id"]
+            if self.has_completed(pid):
+                self.set_status(pid, "completed")
+            elif player["status"] == "completed":
+                self.set_status(pid, "inactive")
+                self.queue(pid)
 
     def award_referrals(self, pair, closing):
         referrals = self.all("""SELECT friend.id AS invited, inviter.id AS recipient, r.inviter,
@@ -680,7 +743,8 @@ class Game:
         pid = self.person(telegram_id)["id"]
         waiting = self.matching_queue()
         if pid in waiting:
-            partner = next((other for other in waiting if self.compatible(pid, other)), None)
+            label = waiting.pop(pid)
+            partner = self.choose_partner(pid, label, waiting)
             if partner is not None:
                 self.assign(pid, partner)
 
