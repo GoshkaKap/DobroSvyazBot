@@ -25,6 +25,7 @@ DESCRIPTION_PROMPTS = (
     t("profile.ask_description_place"),
     t("profile.ask_description_extra"),
 )
+REQUIRED_DESCRIPTION_ANSWERS = 2
 EDIT_FIELDS = {
     "alias": (t("buttons.field_alias"), t("profile.edit_alias")),
     "description": (t("buttons.field_description"), None),
@@ -202,8 +203,6 @@ class Interface:
         if field == "description":
             return self.description_prompt("edit_field", {}, nonce)
         rows = [button(t("buttons.back"), "form"), button(t("buttons.cancel"), "profile")]
-        if field == "name":
-            rows.insert(0, button(t("buttons.clear_name"), f"clear_name:{nonce}"))
         return self.form_admin_button(View(EDIT_FIELDS[field][1], tuple(rows)))
 
     def save_edit(self, field, value):
@@ -223,15 +222,24 @@ class Interface:
         rows = [button(t("buttons.cancel"), "home")]
         if field == "name":
             text += t("profile.name_privacy")
-            rows.insert(0, button(t("buttons.omit_name"), f"no_name:{nonce}"))
         return self.form_admin_button(View(text, tuple(rows)))
 
+    @staticmethod
+    def description_answers(data):
+        answers = list(data.get("description_answers", ()))
+        for index, answer in enumerate(answers[:REQUIRED_DESCRIPTION_ANSWERS]):
+            if not answer.strip():
+                return answers[:index]
+        return answers
+
     def description_prompt(self, step, data, nonce, note=""):
-        index = len(data.get("description_answers", ()))
+        index = len(self.description_answers(data))
         text = f"{index + 1}/{len(DESCRIPTION_PROMPTS)}. {DESCRIPTION_PROMPTS[index]}"
         if index == 0:
             text = t("profile.description_intro") + "\n\n" + text
-        rows = [button(t("buttons.skip_description"), f"skip_description:{nonce}")]
+        rows = []
+        if index >= REQUIRED_DESCRIPTION_ANSWERS:
+            rows.append(button(t("buttons.skip_description"), f"skip_description:{nonce}"))
         if step == "edit_field":
             rows.append(button(t("buttons.back"), "form"))
         rows.append(button(t("buttons.cancel"), "profile" if step == "edit_field" else "home"))
@@ -240,20 +248,19 @@ class Interface:
     def input_description(self, step, text, data):
         editing = step == "edit_field"
         self.g.check_form(self.uid, allow_readmission=not editing)
-        answers = [*data.get("description_answers", ()), text]
+        answers = self.description_answers(data)
+        if len(answers) < REQUIRED_DESCRIPTION_ANSWERS and not text.strip():
+            raise Refused(t("profile.description_required"))
+        answers.append(text)
         description = "\n\n".join(answer for answer in answers if answer)
-        if description:
-            validate_form_field("description", description)
+        validate_form_field("description", description)
+        data["description_answers"] = answers
         if len(answers) < len(DESCRIPTION_PROMPTS):
-            data["description_answers"] = answers
             return self.description_prompt(step, data, self.dialog(step, data))
-        data.pop("description_answers", None)
-        if not description:
-            note = t("profile.description_required") + "\n\n"
-            return self.description_prompt(step, data, self.dialog(step, data), note)
         if editing:
             preview = t("profile.description_preview", description=description)
-            return self.form_admin_button(self.confirm("edit_description", {"description": description}, preview,
+            return self.form_admin_button(self.confirm("edit_description", {"description": description,
+                                                                            "description_answers": answers}, preview,
                                                        t("buttons.confirm"), "profile"))
         data["description"] = description
         return self.form_prompt("class", self.dialog("form_class", data))
@@ -266,7 +273,7 @@ class Interface:
         self.g.check_form(self.uid, allow_readmission=True)
         if field == "class":
             text = self.g.class_label(text)
-        elif field != "name" or text:
+        else:
             validate_form_field(field, text)
         data[field] = text
         if field == "name":
@@ -789,6 +796,12 @@ class Interface:
             self.g.admin(self.uid)
         if "correction_request" in data:
             self.g.correction_target(self.uid, data["correction_request"])
+        if action in {"save", "edit_description"} and len(self.description_answers(data)) < REQUIRED_DESCRIPTION_ANSWERS:
+            step = "form_description" if action == "save" else "edit_field"
+            if action == "edit_description":
+                data["field"] = "description"
+            data["description_answers"] = self.description_answers(data)
+            return self.description_prompt(step, data, self.dialog(step, data), t("profile.description_required") + "\n\n")
         if action == "save":
             saved = self.g.save_form(self.uid, data)
             view = self.profile(t("profile.saved")) if saved else self.readmission_profile()
@@ -841,7 +854,7 @@ class Interface:
         counts = {"home": 0, "task": 0, "profile": 0, "rules": 0, "participation": 0, "form": 0, "referrals": 0,
                   "absence": 0, "return_from_absence": 0, "exit": 0, "rank": 1, "task_history": 1,
                   "choose": 1, "ans": 2, "skip": 1, "skip_ok": 2,
-                  "no_name": 1, "skip_description": 1, "edit_field": 2, "clear_name": 1, "ok": 1, "admin": 0,
+                  "skip_description": 1, "edit_field": 2, "ok": 1, "admin": 0,
                   "readmission_list": 1, "readmission_review": 1, "readmission_decide": 2,
                   "people": 1, "pairs": 1, "delivery": 1, "person": 1,
                   "start_game": 1, "pause_game": 1, "resume_game": 2, "finish_season": 1, "new_season": 1,
@@ -862,16 +875,14 @@ class Interface:
             return menus[command]()
         if command == "form":
             return self.edit_menu()
-        if command in {"edit_field", "clear_name"}:
+        if command == "edit_field":
             step, data, nonce = self.get_dialog()
             if nonce != args[0]:
                 raise Refused(t("errors.button_stale"))
-            if command == "edit_field" and step == "edit_choose" and args[1] in EDIT_FIELDS:
+            if step == "edit_choose" and args[1] in EDIT_FIELDS:
                 self.g.check_form(self.uid)
                 field = args[1]
                 return self.edit_prompt(field, self.dialog("edit_field", {"field": field}))
-            if command == "clear_name" and step == "edit_field" and data["field"] == "name":
-                return self.save_edit("name", "")
             raise Refused(t("errors.button_stale"))
         if command in {"absence", "exit"}:
             return self.participation_confirm(command)
@@ -899,11 +910,6 @@ class Interface:
                                      (step == "edit_field" and data["field"] == "description")):
                 return self.input_description(step, "", data)
             raise Refused(t("errors.button_stale"))
-        if command == "no_name":
-            step, data, nonce = self.get_dialog()
-            if step != "form_name" or nonce != args[0]:
-                raise Refused(t("errors.button_stale"))
-            return self.input_form("name", "", data)
         if command in {"choose", "ans", "skip", "skip_ok"}:
             pid = self.number(args[0])
             if command == "choose":

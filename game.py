@@ -290,8 +290,7 @@ class Game:
         label = self.class_label(data["class"])
         validate_form_field("alias", alias)
         validate_form_field("description", description)
-        if name:
-            validate_form_field("name", name)
+        validate_form_field("name", name)
         if self.needs_readmission(telegram_id):
             self.submit_readmission(telegram_id, {"name": name, "class": label, "alias": alias, "description": description})
             return False
@@ -436,7 +435,7 @@ class Game:
             value = self.class_label(value)
             if value != person["class"] and self.active(person["id"]):
                 raise Refused(t("errors.class_change_active"))
-        elif field != "name" or value:
+        else:
             validate_form_field(field, value)
         needs_review = person["admission"] == "changes"
         if needs_review and value == person[field]:
