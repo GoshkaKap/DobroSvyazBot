@@ -38,11 +38,14 @@ class Acceptance(unittest.TestCase):
         with transaction(self.db) as db:
             Game(db, self.c, START - 1).initialize()
 
-    def register(self, game, uid, description=None, alias=None, *, class_label="9А"):
+    def register(self, game, uid, description=None, alias=None, *, class_label="9А", moderated=True):
         game.user(uid)
         game.save_form(uid, {"name": f"Игрок {uid}", "class": class_label, "alias": alias or f"Псевдоним {uid}",
                              "description": description or f"Подробное описание игрока номер {uid}"})
-        return game.person(uid)["id"]
+        pid = game.person(uid)["id"]
+        if moderated:
+            game.run("UPDATE participants SET moderation_approved=1 WHERE id=?", pid)
+        return pid
 
     def roster(self, game, count):
         game.now = START - 1
@@ -941,9 +944,9 @@ class Acceptance(unittest.TestCase):
     def test_moderation_shows_only_hints_and_sends_the_next_card(self):
         with transaction(self.db) as db:
             game = Game(db, self.c, START)
-            self.register(game, ADMIN)
-            first = self.register(game, 1)
-            second = self.register(game, 2)
+            self.register(game, ADMIN, moderated=False)
+            first = self.register(game, 1, moderated=False)
+            second = self.register(game, 2, moderated=False)
             first_hint = game.participant(first)["description"]
             second_hint = game.participant(second)["description"]
 
@@ -980,11 +983,47 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(game.participant(second)["status"], "dq")
             self.assertEqual(game.season()["state"], "preparation")
 
+    def test_pairing_requires_approval_of_the_current_hint(self):
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            game.start_game(ADMIN)
+            a = self.register(game, 1)
+            b = self.register(game, 2, moderated=False)
+            c = self.register(game, 3, moderated=False)
+            game.user(ADMIN)
+            admin = Interface(game, ADMIN, 1)
+            self.assertIn(t("status.waiting_for_moderation"), Interface(game, 2, 1).task().text)
+            for mode in ("pair_first", "queued_pair_first"):
+                choice = admin.on_callback(f"{mode}:0")
+                self.assertFalse(any(callback.endswith(f":{b}") for row in choice.rows for _, callback in row))
+            self.assertEqual(game.match(), [])
+            with self.assertRaises(Refused):
+                game.assign(a, b, ADMIN)
+            with self.assertRaises(Refused):
+                game.queue_pair(ADMIN, a, b)
+
+            admin.on_callback(f"moderate:{b}:1:ok")
+            pair, = game.match()
+            admin.on_callback(f"moderate:{c}:1:ok")
+            self.assertIsNone(game.queue_pair(ADMIN, a, c))
+            game.update_profile_field(3, "description", "Новая подсказка для повторной проверки")
+            game.skip_and_rematch(1, pair)
+            self.assertIsNone(game.active(a))
+            self.assertIsNone(game.active(c))
+            self.assertEqual(game.activate_queued_pairs(), [])
+            approval = f"moderate:{c}:{game.participant(c)['moderation_version']}:ok"
+
+        self.app.process(self.callback(ADMIN, 2, approval), START)
+        with transaction(self.db) as db:
+            game = Game(db, self.c, START)
+            self.assertEqual(game.active(a)["id"], game.active(c)["id"])
+
     def test_moderation_and_correction_notices_share_decisions(self):
         with transaction(self.db) as db:
             game = Game(db, self.c, START)
             paired, partner, waiting = self.roster(game, 3)
             pair = game.assign(paired, partner)
+            game.run("UPDATE participants SET moderation_approved=0 WHERE season=?", game.id)
             game.user(ADMIN)
             admin = Interface(game, ADMIN, 301)
             card = admin.on_callback("moderation")
@@ -1207,6 +1246,8 @@ class Acceptance(unittest.TestCase):
         with transaction(self.db) as db:
             game = Game(db, self.c, now)
             self.assertEqual(game.person(1)["id"], a)
+            self.assertFalse(game.eligible(game.person(1)))
+            game.approve_moderation(ADMIN, a, game.person(1)["moderation_version"])
             self.assertTrue(game.eligible(game.person(1)))
             self.assertEqual(game.stats(a)["balance"], 5)
             self.assertEqual(game.person(2)["status"], "dq")
@@ -1352,6 +1393,11 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(game.person(2)["admission"], "approved")
             self.assertEqual(game.moderation_next(ADMIN)["description"], "Описание 1")
             game.start_game(ADMIN)
+            self.assertIsNone(game.active(game.person(1)["id"]))
+            for uid in (1, 2):
+                person = game.person(uid)
+                game.approve_moderation(ADMIN, person["id"], person["moderation_version"])
+            game.match()
             self.assertIsNotNone(game.active(game.person(1)["id"]))
             self.assertEqual(game.one("SELECT COUNT(*) FROM roster")[0], 2)
             self.assertNotIn("end", game.season().keys())

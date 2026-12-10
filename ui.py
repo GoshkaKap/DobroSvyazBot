@@ -124,6 +124,8 @@ class Interface:
     def status(self, person):
         if person["status"] == "absent":
             return t("status.absent_until", date=self.g.date(person['absent_until']))
+        if person["status"] == "queued" and not person["moderation_approved"]:
+            return t("status.waiting_for_moderation")
         if person["admission"] != "approved" and person["status"] == "inactive":
             return ADMISSION[person["admission"]]
         if person["status"] == "inactive" and self.g.season()["state"] == "preparation":
@@ -294,7 +296,8 @@ class Interface:
         if not pair:
             previous = self.g.one("""SELECT p.outcome,l.delta FROM ledger l JOIN pairs p ON p.id=l.pair
                                      WHERE l.participant=? ORDER BY l.happened DESC,p.id DESC LIMIT 1""", person["id"])
-            status = t("task.waiting_for_pair") if person["status"] == "queued" else self.status(person)
+            status = (t("task.waiting_for_pair") if person["status"] == "queued" and person["moderation_approved"]
+                      else self.status(person))
             result = t("task.previous", outcome=OUTCOMES[previous['outcome']], delta=previous['delta']) if previous else ""
             return View(t("task.list_card", status=status, balance=stat['balance'], previous=result), navigation)
         info = self.g.assignment(pair["id"], person["id"])

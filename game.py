@@ -507,7 +507,8 @@ class Game:
         statuses = {"queued", "completed"} if manual else {"queued"}
         if allow_paired:
             statuses.add("paired")
-        return bool(person and person["admission"] == "approved" and person["status"] in statuses
+        return bool(person and person["admission"] == "approved" and person["moderation_approved"]
+                    and person["status"] in statuses
                     and self.one("SELECT deliverable FROM users WHERE telegram_id=?", person["telegram_id"])[0])
 
     def compatible(self, a, b):
@@ -615,7 +616,7 @@ class Game:
         rows = self.all("""SELECT p.id,p.class,q.joined FROM queue q JOIN participants p ON p.id=q.participant
                            JOIN users u ON u.telegram_id=p.telegram_id
                            WHERE p.season=? AND p.status='queued' AND p.admission='approved'
-                           AND u.deliverable=1 AND q.auto_after<=?""", self.id, self.now)
+                           AND p.moderation_approved=1 AND u.deliverable=1 AND q.auto_after<=?""", self.id, self.now)
 
         def priority(row):
             stats = self.stats(row["id"])
