@@ -404,8 +404,8 @@ class Interface:
                 button(t("buttons.moderation"), "moderation"),
                 button(t("buttons.readmission"), "readmission_list:0")]
         paused_at = season["paused_at"]
-        if paused_at is None:
-            rows.insert(2, button(t("buttons.create_pair"), "pair_first:0"))
+        if state == "running" and paused_at is None:
+            rows.insert(2, button(t("buttons.create_pair"), "create_pair"))
         if state == "preparation":
             status = t("admin.season_preparation")
             rows.insert(0, button(t("buttons.start_game"), f"start_game:{sequence}"))
@@ -491,8 +491,8 @@ class Interface:
     def people(self, page, mode="people"):
         step, data, _ = self.get_dialog()
         query = data.get("query", "") if step == "search" else ""
-        first = data.get("first") if step == "choose_second" else None
-        if mode == "pair_second" and not first:
+        first = data.get("first") if step == mode else None
+        if mode.endswith("_second") and first is None:
             raise Refused(t("admin.first_required"))
         people = self.g.all("""SELECT p.*,u.deliverable FROM participants p JOIN users u USING(telegram_id)
                                WHERE p.season=? ORDER BY p.name,p.id""", self.g.id)
@@ -518,10 +518,15 @@ class Interface:
             if query:
                 entries = [(label, callback) for label, callback in entries if query in normalize(label)]
         else:
-            people = [p for p in people if self.g.eligible(p, manual=True) and p["id"] != first]
-            prefix = "first" if mode == "pair_first" else "second"
-            entries = [(" · ".join(filter(None, (p["name"], p["class"], p["alias"]))), f"{prefix}:{p['id']}")
-                       for p in people]
+            queued = mode.startswith("queued_pair_")
+            prefix = mode.replace("pair_", "", 1)
+            entries = []
+            for person in people:
+                if person["id"] == first or not self.g.eligible(person, manual=True, allow_paired=queued):
+                    continue
+                busy = t("status.paired") if person["status"] == "paired" else ""
+                label = " · ".join(filter(None, (person["name"], person["class"], person["alias"], busy)))
+                entries.append((label, f"{prefix}:{person['id']}"))
         size = 10
         page = min(page, max(0, (len(entries) - 1) // size))
         rows = [button(clipped(label, 64), callback) for label, callback in entries[page * size:(page + 1) * size]]
@@ -531,8 +536,12 @@ class Interface:
             if query:
                 rows.append(button(t("buttons.clear_search"), "all_people"))
         rows.append(button(t("buttons.admin"), "admin"))
-        title = {"people": t("buttons.people"), "pair_first": t("admin.pick_first"),
-                 "pair_second": t("admin.pick_second")}[mode]
+        if mode == "people":
+            title = t("buttons.people")
+        elif mode.endswith("_first"):
+            title = t("admin.pick_first")
+        else:
+            title = t("admin.pick_second")
         return View(t("admin.people_count", title=title, count=len(entries)), tuple(rows))
 
     def participant(self, pid):
@@ -773,7 +782,7 @@ class Interface:
         if step != "confirm" or nonce != token:
             raise Refused(t("errors.confirmation_stale"))
         action = data["action"]
-        if action in {"manual", "dq", "dm", "changes"}:
+        if action in {"manual", "queue_pair", "dq", "dm", "changes"}:
             self.g.admin(self.uid)
         if "correction_request" in data:
             self.g.correction_target(self.uid, data["correction_request"])
@@ -791,6 +800,10 @@ class Interface:
         elif action == "manual":
             pair = self.g.assign(data["first"], data["second"], self.uid)
             view = self.pair_detail(pair)
+        elif action == "queue_pair":
+            pair = self.g.queue_pair(self.uid, data["first"], data["second"])
+            view = self.pair_detail(pair) if pair is not None else View(
+                t("admin.pair_queued"), (button(t("buttons.admin"), "admin"),))
         elif action == "dq":
             self.g.disqualify(self.uid, data["pid"], data["reason"], data["pair"])
             view = self.participant(data["pid"])
@@ -832,7 +845,9 @@ class Interface:
                   "season_rank": 2, "admin_account": 1,
                   "skip_history": 1, "broadcast": 0, "moderation": 0, "moderate": 3,
                   "pdetail": 1, "hist": 2, "search": 0, "all_people": 0, "changes": 1, "pair_first": 1,
-                  "pair_second": 1, "first": 1, "second": 1, "dm": 1, "break": 1, "bk": 2, "dq": 1}
+                  "pair_second": 1, "first": 1, "second": 1, "dm": 1, "break": 1, "bk": 2, "dq": 1,
+                  "create_pair": 0, "queued_pair_first": 1, "queued_pair_second": 1,
+                  "queued_first": 1, "queued_second": 1}
         if counts.get(command) != len(args):
             raise Refused(t("errors.button_stale"))
         if command == "admin":
@@ -973,6 +988,12 @@ class Interface:
         if command == "all_people":
             self.clear()
             return self.people(0)
+        if command == "create_pair":
+            self.g.require_pairing_open()
+            self.clear()
+            return View(t("admin.pair_mode"), (button(t("buttons.create_pair_now"), "pair_first:0"),
+                        button(t("buttons.queue_pair"), "queued_pair_first:0"),
+                        button(t("buttons.cancel"), "admin")))
         if command == "bk":
             step, data, nonce = self.get_dialog()
             if step != "break_choice" or nonce != args[0] or args[1] not in {"0", "1"}:
@@ -1000,24 +1021,32 @@ class Interface:
                 raise Refused(t("errors.pair_already_closed"))
             self.dialog("break_reason", {"pair": pid})
             return View(t("admin.break_reason_prompt"), (button(t("buttons.cancel"), "admin"),))
-        if command in {"pair_first", "pair_second"}:
-            if self.g.season()["paused_at"] is not None:
-                raise Refused(t("task.season_paused"))
-            if command == "pair_first":
+        if command in {"pair_first", "pair_second", "queued_pair_first", "queued_pair_second"}:
+            self.g.require_pairing_open()
+            if command.endswith("_first"):
                 self.clear()
             return self.people(pid, command)
-        if command == "first":
-            if not self.g.eligible(self.g.participant(pid), manual=True):
+        if command in {"first", "queued_first"}:
+            queued = command == "queued_first"
+            self.g.require_pairing_open()
+            if not self.g.eligible(self.g.participant(pid), manual=True, allow_paired=queued):
                 raise Refused(t("errors.player_unavailable_now"))
-            self.dialog("choose_second", {"first": pid})
-            return self.people(0, "pair_second")
-        if command == "second":
+            mode = "queued_pair_second" if queued else "pair_second"
+            self.dialog(mode, {"first": pid})
+            return self.people(0, mode)
+        if command in {"second", "queued_second"}:
+            queued = command == "queued_second"
+            self.g.require_pairing_open()
+            mode = "queued_pair_second" if queued else "pair_second"
             step, data, _ = self.get_dialog()
-            first, second = self.g.participant(data["first"]) if step == "choose_second" else None, self.g.participant(pid)
+            first = self.g.participant(data["first"]) if step == mode else None
+            second = self.g.participant(pid)
             if not first or not second or first["id"] == pid:
                 raise Refused(t("errors.two_players_required"))
-            return self.confirm("manual", {"first": first["id"], "second": pid},
-                                t("admin.manual_pair_preview", first=first['alias'], second=second['alias']), cancel="admin")
+            action = "queue_pair" if queued else "manual"
+            preview = t("admin.queued_pair_preview", first=first["alias"], second=second["alias"]) if queued else t(
+                "admin.manual_pair_preview", first=first["alias"], second=second["alias"])
+            return self.confirm(action, {"first": first["id"], "second": pid}, preview, cancel="admin")
         person = self.g.participant(pid)
         if not person:
             raise Refused(t("errors.player_unavailable"))

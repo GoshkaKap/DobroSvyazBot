@@ -360,12 +360,50 @@ class Acceptance(unittest.TestCase):
             self.assertEqual(g.stats(b)["balance"], 0)
             self.assertEqual(g.one("SELECT COUNT(*) FROM ledger WHERE pair=?", pair)[0], 2)
 
+    def test_queued_admin_pair_waits_without_blocking_matching_and_has_priority_after_skip(self):
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            a, b, c, d = self.roster(g, 4)
+            current = g.assign(a, b)
+            g.user(ADMIN)
+            ui = Interface(g, ADMIN, 1)
+            modes = ui.on_callback("create_pair")
+            self.assertEqual([row[0][1] for row in modes.rows[:2]], ["pair_first:0", "queued_pair_first:0"])
+            immediate = ui.on_callback("pair_first:0")
+            self.assertNotIn(f"first:{a}", [row[0][1] for row in immediate.rows])
+            queued = ui.on_callback("queued_pair_first:0")
+            self.assertIn(f"queued_first:{a}", [row[0][1] for row in queued.rows])
+            ui.on_callback(f"queued_first:{a}")
+            confirmation = ui.on_callback(f"queued_second:{c}")
+            self.assertEqual(ui.on_callback(confirmation.rows[0][0][1]).text, t("admin.pair_queued"))
+            self.assertIsNone(g.active(c))
+            with self.assertRaisesRegex(Refused, t("errors.player_already_queued")):
+                g.queue_pair(ADMIN, c, d)
+
+        with transaction(self.db) as db:
+            g = Game(db, self.c, START + 1)
+            other, = g.match()
+            self.assertEqual((g.pair(other)["a"], g.pair(other)["b"]), (c, d))
+            g.break_pair(ADMIN, other, "Проверка очереди", False)
+            e = self.register(g, 5)
+            g.skip_and_rematch(1, current)
+            pair = g.active(a)
+            self.assertEqual((pair["a"], pair["b"], pair["manual"]), (a, c, 1))
+            self.assertIsNone(g.active(e))
+            self.assertIsNone(g.one("SELECT 1 FROM queued_pairs"))
+            self.assertEqual(g.activate_queued_pairs(), [])
+            self.assertEqual(g.one("SELECT COUNT(*) FROM outbox WHERE kind='new' AND object_id=?", pair["id"])[0], 2)
+
     def test_rank_and_final_after_delayed_worker(self):
         with transaction(self.db) as db:
             g = Game(db, self.c)
-            ids = self.roster(g, 4)
+            ids = self.roster(g, 6)
             pair = g.assign(ids[0], ids[1])
             g.skip(1, pair)
+            second = g.assign(ids[4], ids[5])
+            g.skip(5, second)
+            places = [(1, 5), (1, 5), (2, 0), (2, 0), (2, 0), (2, 0)]
+            self.assertEqual([(r["place"], r["balance"]) for r in g.rated()], places)
             earlier = g.assign(ids[0], ids[2])
             g.now = START + PAIR_SECONDS
             later = g.assign(ids[1], ids[3])
@@ -376,14 +414,22 @@ class Acceptance(unittest.TestCase):
                 g.finish(ADMIN)
             self.assertEqual(g.pair(earlier)["outcome"], "expired")
             self.assertEqual(g.pair(later)["outcome"], "end")
-            self.assertEqual([(r["place"], r["balance"]) for r in g.rated()], [(1, 5), (2, 0), (2, 0), (2, 0)])
+            self.assertEqual([(r["place"], r["balance"]) for r in g.rated()], places)
             self.assertIn("Ваше место: 2", Interface(g, 3, 0).ranking(0).text)
             results = g.all("SELECT payload FROM outbox WHERE kind='final'")
-            self.assertEqual(len(results), 4)
+            self.assertEqual(len(results), 6)
             self.assertIn("Псевдоним 2", json.loads(results[0]["payload"])["parts"][0])
             self.assertFalse(g.match())
             with self.assertRaises(Refused):
                 g.answer(2, later, "no")
+            g.run("UPDATE final_ranking SET place=3 WHERE balance=0")
+            g.run("DROP TABLE queued_pairs")
+            g.run("PRAGMA user_version=11")
+
+        migrate(self.db)
+        with transaction(self.db) as db:
+            g = Game(db, self.c)
+            self.assertEqual([(r["place"], r["balance"]) for r in g.rated()], places)
 
     def test_new_registration_updates_full_completion(self):
         with transaction(self.db) as db:

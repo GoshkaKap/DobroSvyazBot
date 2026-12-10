@@ -210,7 +210,7 @@ class Game:
                     p.status='completed' AS completed
                 FROM participants p
                 WHERE p.season=? AND p.approved_at IS NOT NULL AND p.status NOT IN ('exited','dq')
-            ) SELECT *,RANK() OVER (ORDER BY balance DESC) AS place
+            ) SELECT *,DENSE_RANK() OVER (ORDER BY balance DESC) AS place
               FROM balances ORDER BY place,alias,participant""", self.id)
 
     def admin(self, telegram_id):
@@ -242,6 +242,9 @@ class Game:
         self.run("UPDATE participants SET status=? WHERE id=?", status, person_id)
         if status != "queued":
             self.run("DELETE FROM queue WHERE participant=?", person_id)
+        if status in {"exited", "dq"}:
+            self.run("DELETE FROM queued_pairs WHERE season=? AND (a=? OR b=?)",
+                     self.id, person_id, person_id)
 
     def queue(self, person_id, joined=None, auto_after=None):
         person = self.participant(person_id)
@@ -500,8 +503,10 @@ class Game:
                     WHERE season=? AND telegram_id=? AND status='pending' AND kind='correction'""",
                  self.id, telegram_id)
 
-    def eligible(self, person, *, manual=False):
+    def eligible(self, person, *, manual=False, allow_paired=False):
         statuses = {"queued", "completed"} if manual else {"queued"}
+        if allow_paired:
+            statuses.add("paired")
         return bool(person and person["admission"] == "approved" and person["status"] in statuses
                     and self.one("SELECT deliverable FROM users WHERE telegram_id=?", person["telegram_id"])[0])
 
@@ -520,11 +525,17 @@ class Game:
     def assign(self, first, second, admin=None):
         if admin is not None:
             self.admin(admin)
+        return self._assign(first, second, admin)
+
+    def require_pairing_open(self):
         season = self.season()
         if season["state"] != "running":
             raise Refused(t("errors.season_inactive"))
         if season["paused_at"] is not None:
             raise Refused(t("task.season_paused"))
+
+    def _assign(self, first, second, admin):
+        self.require_pairing_open()
         if first == second:
             raise Refused(t("errors.two_players_required"))
         a, b = sorted((first, second))
@@ -565,6 +576,41 @@ class Game:
             self.audit(admin, "manual_pair", pair_id)
         return pair_id
 
+    def queue_pair(self, admin, first, second):
+        self.admin(admin)
+        self.require_pairing_open()
+        if first == second:
+            raise Refused(t("errors.two_players_required"))
+        a, b = sorted((first, second))
+        people = [self.participant(pid) for pid in (a, b)]
+        if not all(self.eligible(p, manual=True, allow_paired=True) for p in people):
+            raise Refused(t("errors.match_unavailable"))
+        # All writes run in an immediate transaction, including checks across both columns.
+        if self.one("SELECT 1 FROM queued_pairs WHERE season=? AND (a IN (?,?) OR b IN (?,?))",
+                    self.id, a, b, a, b):
+            raise Refused(t("errors.player_already_queued"))
+        if all(self.eligible(p, manual=True) for p in people):
+            return self._assign(a, b, admin)
+        queued = self.run("INSERT INTO queued_pairs(season,a,b,admin) VALUES(?,?,?,?)", self.id, a, b, admin)
+        self.audit(admin, "queue_pair", queued.lastrowid)
+        return None
+
+    def activate_queued_pairs(self):
+        season = self.season()
+        if season["state"] != "running" or season["paused_at"] is not None:
+            return []
+        created = []
+        ready = self.all("""SELECT q.* FROM queued_pairs q
+                            WHERE q.season=? AND NOT EXISTS (
+                                SELECT 1 FROM active_slots s WHERE s.participant IN (q.a,q.b))
+                            ORDER BY q.id""", self.id)
+        for row in ready:
+            people = (self.participant(row[side]) for side in ("a", "b"))
+            if all(self.eligible(p, manual=True) for p in people):
+                created.append(self._assign(row["a"], row["b"], row["admin"]))
+                self.run("DELETE FROM queued_pairs WHERE id=?", row["id"])
+        return created
+
     def matching_queue(self):
         rows = self.all("""SELECT p.id,p.class,q.joined FROM queue q JOIN participants p ON p.id=q.participant
                            JOIN users u ON u.telegram_id=p.telegram_id
@@ -599,8 +645,8 @@ class Game:
         season = self.season()
         if season["state"] != "running" or season["paused_at"] is not None:
             return []
+        created = self.activate_queued_pairs()
         remaining = self.matching_queue()
-        created = []
         for pid in list(remaining):
             if pid not in remaining:
                 continue
@@ -741,6 +787,7 @@ class Game:
 
     def skip_and_rematch(self, telegram_id, pair_id):
         self.skip(telegram_id, pair_id)
+        self.activate_queued_pairs()
         pid = self.person(telegram_id)["id"]
         waiting = self.matching_queue()
         if pid in waiting:
@@ -839,7 +886,7 @@ class Game:
         season = self.season()
         if season["state"] != "running" or season["paused_at"] is not None:
             raise Refused(t("errors.pause_unavailable"))
-        self.advance()
+        self.advance(activate_queue=False)
         self.run("UPDATE seasons SET paused_at=? WHERE id=?", self.now, self.id)
         self.run("""UPDATE pairs SET paused_at=? WHERE season=? AND closed IS NULL AND paused_at IS NULL""",
                  self.now, self.id)
@@ -936,7 +983,7 @@ class Game:
         self.run("UPDATE seasons SET next_pairing=? WHERE id=?", self.now + self.c.match_interval_minutes * 60, self.id)
         return self.match()
 
-    def advance(self):
+    def advance(self, *, activate_queue=True):
         season = self.season()
         if season["state"] != "running" or season["paused_at"] is not None:
             return False
@@ -948,13 +995,15 @@ class Game:
                               AND absent_until<=?""", self.id, self.now)
         for row in resumed:
             self.resume_participation(row["id"], row["absent_until"])
-        return bool(resumed or due)
+        created = self.activate_queued_pairs() if activate_queue else []
+        return bool(resumed or due or created)
 
     def finish(self, admin):
         self.admin(admin)
         if self.season()["state"] != "running":
             raise Refused(t("errors.finish_unavailable"))
-        self.advance()
+        self.advance(activate_queue=False)
+        self.run("DELETE FROM queued_pairs WHERE season=?", self.id)
         for pair in self.all("SELECT * FROM pairs WHERE season=? AND closed IS NULL", self.id):
             self.close(pair, "end")
         ranking = self.rated()

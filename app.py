@@ -72,6 +72,7 @@ class Application:
                     g.run("UPDATE users SET deliverable=? WHERE telegram_id=?", status == "member", uid)
                 if status == "member":
                     g.sync_review_notices(uid)
+                    g.activate_queued_pairs()
                 return uid, None
 
             reachable = g.one("SELECT deliverable FROM users WHERE telegram_id=?", uid)[0]
@@ -90,6 +91,8 @@ class Application:
             except Refused as error:
                 db.execute("ROLLBACK TO interaction")
                 view = str(error) if callback else View(str(error))
+            else:
+                g.activate_queued_pairs()
             db.execute("RELEASE interaction")
             return uid, view
 
